@@ -80,6 +80,13 @@ jobs:
           ls -la "$APP" "$APP/PlugIns/MessagesExtension.appex"
           plutil -p "$APP/PlugIns/MessagesExtension.appex/Info.plist" | grep -i -A3 icon || true
           xcrun assetutil --info "$APP/PlugIns/MessagesExtension.appex/Assets.car" | head -c 4000 || true
+      - name: swinfo dump
+        run: |
+          IPA=$(find build/export -name '*.ipa' | head -1)
+          SW=$(find /Applications/Xcode*.app -name swinfo -path '*ContentDelivery*' 2>/dev/null | head -1)
+          echo "swinfo: $SW"
+          "$SW" -f "$IPA" > /tmp/swinfo.txt 2>&1 || true
+          grep -i -B2 -A8 'icon' /tmp/swinfo.txt | head -c 6000 || head -c 6000 /tmp/swinfo.txt
       - name: Upload to TestFlight
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
