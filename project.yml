@@ -16,6 +16,10 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.drewhou.dailygames
         INFOPLIST_FILE: App/Info.plist
         TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
   MessagesExtension:
     type: app-extension.messages
     platform: iOS
@@ -25,3 +29,6 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.drewhou.dailygames.messages
         INFOPLIST_FILE: MessagesExtension/Info.plist
         TARGETED_DEVICE_FAMILY: "1,2"
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
