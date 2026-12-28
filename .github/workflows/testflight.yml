@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
 jobs:
   testflight:
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - name: Install XcodeGen
@@ -24,6 +24,8 @@ jobs:
           rm -f MessagesExtension/iMessage*.png
           sed -i '' '/ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS/d' project.yml
           ls MessagesExtension/Assets.xcassets
+      - name: Create iMessage appiconset
+        run: python3 .github/scripts/make_appicon.py
       - name: Generate project
         run: xcodegen generate
       - name: Write App Store Connect API key
