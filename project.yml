@@ -8,6 +8,7 @@ targets:
     type: application
     platform: iOS
     sources: [App]
+    resources: [App/Assets.xcassets]
     dependencies:
       - target: MessagesExtension
         embed: true
@@ -24,6 +25,7 @@ targets:
     type: app-extension.messages
     platform: iOS
     sources: [MessagesExtension]
+    resources: [MessagesExtension/Assets.xcassets]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.drewhou.dailygames.messages

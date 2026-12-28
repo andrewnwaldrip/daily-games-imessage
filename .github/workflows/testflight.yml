@@ -56,12 +56,6 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CURRENT_PROJECT_VERSION=${{ github.run_number }} \
             archive
-      - name: Patch extension icon files
-        run: |
-          PLIST=build/DailyGames.xcarchive/Products/Applications/DailyGames.app/PlugIns/MessagesExtension.appex/Info.plist
-          /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles: string 'iMessage App Icon1024x768'" "$PLIST"
-          /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles: string 'iMessage App Icon1024x1024'" "$PLIST"
-          plutil -p "$PLIST" | grep -i -A8 CFBundleIcons
       - name: Export IPA
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
