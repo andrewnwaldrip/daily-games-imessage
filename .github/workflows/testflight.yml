@@ -16,6 +16,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install XcodeGen
         run: brew install xcodegen
+      - name: Remove extension AppIcon set
+        run: |
+          rm -rf MessagesExtension/Assets.xcassets/AppIcon.appiconset
+          rm -f MessagesExtension/iMessage*.png
+          sed -i '' '/ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS/d' project.yml
+          ls MessagesExtension/Assets.xcassets
       - name: Generate project
         run: xcodegen generate
       - name: Write App Store Connect API key
@@ -81,11 +87,12 @@ jobs:
             -authenticationKeyID "$ASC_KEY_ID" \
             -authenticationKeyIssuerID "$ASC_ISSUER_ID"
       - name: Debug icon assets
+        if: always()
         run: |
           APP=build/DailyGames.xcarchive/Products/Applications/DailyGames.app
           ls -la "$APP" "$APP/PlugIns/MessagesExtension.appex"
           plutil -p "$APP/PlugIns/MessagesExtension.appex/Info.plist" | grep -i -A3 icon || true
-          xcrun assetutil --info "$APP/PlugIns/MessagesExtension.appex/Assets.car" | head -c 4000 || true
+          xcrun assetutil --info "$APP/PlugIns/MessagesExtension.appex/Assets.car" | head -c 20000 || true
       - name: swinfo dump
         run: |
           IPA=$(find build/export -name '*.ipa' | head -1)
