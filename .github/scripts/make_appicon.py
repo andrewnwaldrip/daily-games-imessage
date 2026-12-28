@@ -1,4 +1,4 @@
-import json, os, shutil, subprocess
+import json, os, pathlib, shutil, subprocess
 src = 'MessagesExtension/Assets.xcassets/'
 src += 'iMessage App Icon.stickersiconset/icon-1024x1024.png'
 dst = 'MessagesExtension/Assets.xcassets/'
@@ -22,4 +22,7 @@ contents = {'images':images,
 with open(dst + '/Contents.json','w') as f:
     json.dump(contents, f, indent=2)
 print(os.listdir(dst))
-shutil.rmtree('MessagesExtension/Assets.xcassets/iMessage App Icon.stickersiconset')
+os.rename('MessagesExtension/Assets.xcassets/iMessage App Icon.stickersiconset','MessagesExtension/Assets.xcassets/StickersIcon.stickersiconset')
+q=pathlib.Path('MessagesExtension/Info.plist'); u=q.read_text()
+u=u.replace('<string>iMessage App Icon</string>','<string>StickersIcon</string>')
+q.write_text(u)
