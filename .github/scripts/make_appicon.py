@@ -2,7 +2,7 @@ import json, os, pathlib, shutil, subprocess
 src = 'MessagesExtension/Assets.xcassets/'
 src += 'iMessage App Icon.stickersiconset/icon-1024x1024.png'
 dst = 'MessagesExtension/Assets.xcassets/'
-dst += 'iMessage App Icon.appiconset'
+dst += 'AppIcon.appiconset'
 os.makedirs(dst, exist_ok=True)
 shutil.copy(src, dst + '/icon-1024x1024.png')
 for n in (120, 180, 167, 152):
@@ -22,7 +22,4 @@ contents = {'images':images,
 with open(dst + '/Contents.json','w') as f:
     json.dump(contents, f, indent=2)
 print(os.listdir(dst))
-os.rename('MessagesExtension/Assets.xcassets/iMessage App Icon.stickersiconset','MessagesExtension/Assets.xcassets/StickersIcon.stickersiconset')
-q=pathlib.Path('MessagesExtension/Info.plist'); u=q.read_text()
-u=u.replace('<string>iMessage App Icon</string>','<string>StickersIcon</string>')
 q.write_text(u)

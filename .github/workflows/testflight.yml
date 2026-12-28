@@ -60,8 +60,6 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CURRENT_PROJECT_VERSION=${{ github.run_number }} \
             archive
-      - name: Add rectangular iMessage icons
-        run: python3 .github/scripts/add_icons.py
       - name: Export IPA
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
