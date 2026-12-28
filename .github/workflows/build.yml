@@ -1,0 +1,34 @@
+name: Build Daily Games
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate project
+        run: xcodegen generate
+      - name: Build (simulator, unsigned proof it compiles)
+        run: |
+          xcodebuild -project DailyGames.xcodeproj -scheme DailyGames \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO build
+      # Signing + TestFlight upload go here once the Apple Developer
+      # account exists: import cert/profile from secrets, archive,
+      # then `xcrun altool --upload-app` with an App Store Connect API key.
+      - name: Simulator smoke test + screenshot
+        run: |
+          xcodebuild -project DailyGames.xcodeproj -scheme DailyGames \
+            -destination 'platform=iOS Simulator,name=iPhone 16' \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+          APP=$(find build -name 'DailyGames.app' -path '*iphonesimulator*' | head -1)
+          xcrun simctl boot 'iPhone 16' || true
+          xcrun simctl install booted "$APP"
+          xcrun simctl launch booted com.drewhou.dailygames
+          sleep 3
+          xcrun simctl io booted screenshot simulator.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: simulator-screenshot
+          path: simulator.png
