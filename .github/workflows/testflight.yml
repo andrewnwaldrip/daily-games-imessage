@@ -64,7 +64,7 @@ jobs:
           <key>method</key><string>app-store-connect</string>
           <key>teamID</key><string>${APPLE_TEAM_ID}</string>
           <key>signingStyle</key><string>automatic</string>
-          <key>uploadSymbols</key><true/>
+          <key>uploadSymbols</key><true/><key>destination</key><string>upload</string>
           </dict></plist>
           EOF
           xcodebuild -exportArchive \
@@ -88,7 +88,7 @@ jobs:
           "$SW" -f "$IPA" > /tmp/swinfo.txt 2>&1 || true
           python3 - <<'PYEOF'
           import plistlib,re
-          data=open('/tmp/swinfo.txt','rb').read()
+          import os; data=open('/tmp/swinfo.txt','rb').read() if os.path.exists('/tmp/swinfo.txt') else b''
           m=re.search(rb'<\?xml.*</plist>',data,re.S)
           print('plist found',bool(m),len(data))
           if m:
@@ -103,11 +103,3 @@ jobs:
                       for i,v in enumerate(o): walk(v,f'{path}[{i}]')
               walk(d)
           PYEOF
-      - name: Upload to TestFlight
-        env:
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-        run: |
-          IPA=$(find build/export -name '*.ipa' | head -1)
-          xcrun altool --upload-app --type ios --file "$IPA" \
-            --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
