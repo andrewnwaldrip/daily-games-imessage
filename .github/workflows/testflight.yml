@@ -84,9 +84,24 @@ jobs:
         run: |
           IPA=$(find build/export -name '*.ipa' | head -1)
           SW=$(find /Applications/Xcode*.app -name swinfo -path '*ContentDelivery*' 2>/dev/null | head -1)
-          echo "swinfo: $SW"
           "$SW" -f "$IPA" > /tmp/swinfo.txt 2>&1 || true
-          grep -i -B2 -A8 'icon' /tmp/swinfo.txt | head -c 6000 || head -c 6000 /tmp/swinfo.txt
+          python3 - <<'PYEOF'
+          import plistlib,re
+          data=open('/tmp/swinfo.txt','rb').read()
+          m=re.search(rb'<\?xml.*</plist>',data,re.S)
+          print('plist found',bool(m),len(data))
+          if m:
+              d=plistlib.loads(m.group(0))
+              def walk(o,path=''):
+                  if isinstance(o,dict):
+                      for k,v in o.items():
+                          if 'icon' in str(k).lower() or 'bundle-path' in str(k) or 'product' in str(k).lower():
+                              print(path+'/'+str(k),repr(v)[:500])
+                          walk(v,path+'/'+str(k))
+                  elif isinstance(o,list):
+                      for i,v in enumerate(o): walk(v,f'{path}[{i}]')
+              walk(d)
+          PYEOF
       - name: Upload to TestFlight
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
