@@ -22,4 +22,3 @@ contents = {'images':images,
 with open(dst + '/Contents.json','w') as f:
     json.dump(contents, f, indent=2)
 print(os.listdir(dst))
-q.write_text(u)
