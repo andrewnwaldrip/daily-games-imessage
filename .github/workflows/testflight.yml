@@ -11,11 +11,13 @@ on:
   workflow_dispatch:
 jobs:
   testflight:
-    runs-on: macos-26
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: Install XcodeGen
         run: brew install xcodegen
+      - name: Xcode version
+        run: xcodebuild -version
       - name: Remove extension AppIcon set
         run: |
           rm -rf MessagesExtension/Assets.xcassets/AppIcon.appiconset
