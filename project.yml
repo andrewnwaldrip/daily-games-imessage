@@ -1,0 +1,27 @@
+name: DailyGames
+options:
+  bundleIdPrefix: com.drewhou
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  DailyGames:
+    type: application
+    platform: iOS
+    sources: [App]
+    dependencies:
+      - target: MessagesExtension
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.drewhou.dailygames
+        INFOPLIST_FILE: App/Info.plist
+        TARGETED_DEVICE_FAMILY: "1,2"
+  MessagesExtension:
+    type: app-extension.messages
+    platform: iOS
+    sources: [MessagesExtension]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.drewhou.dailygames.messages
+        INFOPLIST_FILE: MessagesExtension/Info.plist
+        TARGETED_DEVICE_FAMILY: "1,2"
