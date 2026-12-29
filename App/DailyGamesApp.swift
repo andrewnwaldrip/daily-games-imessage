@@ -4,6 +4,7 @@ import WebKit
 import AuthenticationServices
 import PhotosUI
 import StoreKit
+import SafariServices
 
 private let scoreboardURL = URL(string: "https://daily-games-scoreboard.vercel.app")!
 private let gameOrder = ["krillion", "umps", "wordle"]
@@ -987,6 +988,8 @@ struct GameView: View {
                 Spacer()
                 Button { model.webView.reload() } label: { Image(systemName: "arrow.clockwise") }
                     .accessibilityLabel("Reload")
+                Button { model.openInSafari() } label: { Image(systemName: "safari") }
+                    .accessibilityLabel("Open in Safari to sign in")
             }
             .font(.body.weight(.semibold))
             .padding(.horizontal, 16).padding(.vertical, 10)
@@ -1008,7 +1011,29 @@ struct GameView: View {
                 PopupWebView(webView: popup.webView)
             }
         }
+        .sheet(item: $model.safariAuth) { auth in
+            VStack(spacing: 0) {
+                HStack {
+                    Text("Google blocks sign-in inside apps, so this opens in Safari. Sign in there, then use the Safari button to play signed in — the in-app browser can't share that session.")
+                        .font(.footnote)
+                    Spacer()
+                    Button("Done") { model.safariAuth = nil; model.webView.reload() }
+                }
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .background(.bar)
+                Divider()
+                SafariView(url: auth.url)
+            }
+        }
     }
+}
+
+struct SafariView: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        SFSafariViewController(url: url)
+    }
+    func updateUIViewController(_ vc: SFSafariViewController, context: Context) {}
 }
 
 struct PopupWebView: UIViewRepresentable {
@@ -1032,7 +1057,7 @@ struct LoginView: View {
     @State private var displayName = ""
     @State private var editName = ""
     @State private var profileNote: String?
-    @State private var showClaim = false
+    @State private var setupMode: String? = nil // nil = choose, "new", "claim"
     @State private var selectedPlayer = ""
     @State private var legacyPin = ""
     @State private var claimCode = ""
@@ -1046,6 +1071,17 @@ struct LoginView: View {
     var body: some View {
         NavigationStack {
             Form {
+                if busy {
+                    Section { HStack(spacing: 12) { ProgressView(); Text("Working…") } }
+                }
+                if let error {
+                    Section {
+                        Label(error, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                        Button("Try again") { self.error = nil }
+                    }
+                }
+                if let note { Section { Text(note).foregroundStyle(.green) } }
                 if let name = meName {
                     Section {
                         HStack(spacing: 12) {
@@ -1085,8 +1121,17 @@ struct LoginView: View {
                                     Text(player.name)
                                     Spacer()
                                     if let code = issuedClaimCodes[player.id] {
-                                        Text(code).font(.body.monospaced().weight(.semibold))
-                                            .textSelection(.enabled)
+                                        VStack(alignment: .trailing, spacing: 6) {
+                                            Text(code).font(.body.monospaced().weight(.semibold))
+                                                .textSelection(.enabled)
+                                            HStack(spacing: 14) {
+                                                Button("Copy") { UIPasteboard.general.string = code }
+                                                ShareLink(item: "Daily Games claim code for \(player.name): \(code) — open the app, Sign in with Apple, tap \u201cI already have a profile\u201d and enter it.") { Text("Share") }
+                                                Button("New code") { issueClaimCode(player.id) }
+                                            }
+                                            .font(.footnote)
+                                            .disabled(busy)
+                                        }
                                     } else {
                                         Button("Claim code") { issueClaimCode(player.id) }
                                             .disabled(busy)
@@ -1096,7 +1141,7 @@ struct LoginView: View {
                         } header: {
                             Text("Admin: legacy claim codes")
                         } footer: {
-                            Text("For profiles not on Apple yet in this group. Each code works once and expires in 7 days — text it to them.")
+                            Text("Send each code privately to that person only — anyone with it can claim their profile. Works once, expires in 7 days. Making a new code kills the old one.")
                         }
                     }
                     Section {
@@ -1118,24 +1163,55 @@ struct LoginView: View {
                     }
                 } else {
                     Section {
-                        TextField("Display name", text: $displayName)
-                            .textInputAutocapitalization(.words)
-                        Button { appleSignup() } label: {
-                            if busy { ProgressView().frame(maxWidth: .infinity) }
-                            else { Text("Create account").font(.headline).frame(maxWidth: .infinity) }
-                        }
-                        .disabled(busy || displayName.trimmingCharacters(in: .whitespaces).count < 2)
-                    } header: {
-                        Text("New here? Pick a display name")
-                    } footer: {
-                        Text(board.pendingInviteCode == nil
-                             ? "Then create a group or join one with an invite link/code."
-                             : "You'll join the invited group automatically.")
+                        Label("Apple sign-in worked", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                        Text("One more step — are you new, or do you already have a Daily Games profile?")
                     }
-                    Section {
-                        if !showClaim {
-                            Button("I already have a profile") { showClaim = true }
-                        } else {
+                    if setupMode == nil {
+                        Section {
+                            Button { setupMode = "new" } label: {
+                                Label("Create new profile", systemImage: "person.badge.plus")
+                                    .font(.headline).frame(maxWidth: .infinity)
+                            }
+                            Button { setupMode = "claim" } label: {
+                                Label("I already have a profile", systemImage: "person.crop.circle.badge.checkmark")
+                                    .font(.headline).frame(maxWidth: .infinity)
+                            }
+                        }
+                    }
+                    if setupMode == "new" {
+                        Section {
+                            TextField("Display name", text: $displayName)
+                                .textInputAutocapitalization(.words)
+                            Button { appleSignup() } label: {
+                                if busy { ProgressView().frame(maxWidth: .infinity) }
+                                else { Text("Create profile").font(.headline).frame(maxWidth: .infinity) }
+                            }
+                            .disabled(busy || displayName.trimmingCharacters(in: .whitespaces).count < 2)
+                        } header: {
+                            Text("Create new profile")
+                        } footer: {
+                            Text(board.pendingInviteCode == nil
+                                 ? "Then create a group or join one with an invite link/code."
+                                 : "You'll join the invited group automatically.")
+                        }
+                    }
+                    if setupMode == "claim" {
+                        Section {
+                            TextField("Claim code from admin", text: $claimCode)
+                                .textInputAutocapitalization(.characters)
+                                .autocorrectionDisabled()
+                            Button { appleClaimWithCode() } label: {
+                                if busy { ProgressView().frame(maxWidth: .infinity) }
+                                else { Text("Claim with code").font(.headline).frame(maxWidth: .infinity) }
+                            }
+                            .disabled(busy || claimCode.trimmingCharacters(in: .whitespaces).count < 8)
+                        } header: {
+                            Text("Claim your existing profile")
+                        } footer: {
+                            Text("Ask the admin for your one-time claim code. Your scores, groups and history carry over.")
+                        }
+                        Section {
                             ForEach(unlinkedPlayers, id: \.id) { player in
                                 Button {
                                     selectedPlayer = player.id
@@ -1157,27 +1233,19 @@ struct LoginView: View {
                                 Text("Claim with old PIN").font(.headline).frame(maxWidth: .infinity)
                             }
                             .disabled(busy || selectedPlayer.isEmpty || legacyPin.count < 4)
-                            TextField("Claim code from admin", text: $claimCode)
-                                .textInputAutocapitalization(.characters)
-                                .autocorrectionDisabled()
-                            Button { appleClaimWithCode() } label: {
-                                Text("Claim with code").font(.headline).frame(maxWidth: .infinity)
-                            }
-                            .disabled(busy || claimCode.trimmingCharacters(in: .whitespaces).count < 8)
+                        } header: {
+                            Text("Or use your old PIN")
                         }
-                    } header: {
-                        Text("Already have a profile?")
-                    } footer: {
-                        Text("Claiming links Apple to your existing profile — scores, groups and history stay. Needs your old PIN or a one-time claim code from the admin; a name alone can't take over a profile.")
                     }
                     Section {
+                        if setupMode != nil {
+                            Button("Back") { setupMode = nil; error = nil }
+                        }
                         Button("Start over", role: .destructive) {
-                            pendingAppleToken = nil; showClaim = false; error = nil
+                            pendingAppleToken = nil; setupMode = nil; error = nil
                         }
                     }
                 }
-                if let note { Section { Text(note).foregroundStyle(.green) } }
-                if let error { Section { Text(error).foregroundStyle(.red) } }
                 Section("Tip jar") { TipJarView() }
             }
             .navigationTitle("Login")
@@ -1226,7 +1294,7 @@ struct LoginView: View {
     private func finish(_ result: WebViewModel.AuthResult) async {
         loggedInName = result.name
         pendingAppleToken = nil
-        showClaim = false
+        setupMode = nil
         legacyPin = ""; claimCode = ""
         if let joined = result.joinedGroupId {
             board.clearPendingInvite()
@@ -1248,8 +1316,9 @@ struct LoginView: View {
                 let result = try await web.appleLogin(token: token,
                                                       inviteCode: board.pendingInviteCode)
                 await finish(result)
-            } catch let e as ScoreError where e.needsSetup {
+            } catch let e as ScoreError where e.needsSetup || e.message.contains("pick a display name") {
                 pendingAppleToken = token
+                setupMode = nil
                 error = nil
             } catch {
                 self.error = (error as? ScoreError)?.message ?? "Apple sign-in failed."
@@ -1487,6 +1556,16 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
     @Published var canGoForward = false
     @Published var pageLabel = "Scoreboard"
     @Published var popup: Popup?
+    @Published var safariAuth: SafariAuth?
+    struct SafariAuth: Identifiable { let id = UUID(); let url: URL }
+    /// Google refuses OAuth in embedded web views ("That didn't work").
+    /// Route accounts.google.com to Safari instead of a dead popup.
+    static func isGoogleAuth(_ url: URL?) -> Bool {
+        url?.host()?.lowercased() == "accounts.google.com"
+    }
+    func openInSafari() {
+        if let url = webView.url { UIApplication.shared.open(url) }
+    }
     var lastPlayedGame: String?
 
     struct Popup: Identifiable {
@@ -1566,6 +1645,16 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
         }
     }
 
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if Self.isGoogleAuth(navigationAction.request.url) {
+            popup = nil
+            if let url = navigationAction.request.url { safariAuth = SafariAuth(url: url) }
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         if webView === self.webView { handle(url: webView.url) }
     }
@@ -1586,6 +1675,11 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
                  for navigationAction: WKNavigationAction,
                  windowFeatures: WKWindowFeatures) -> WKWebView? {
         guard navigationAction.targetFrame == nil else { return nil }
+        if Self.isGoogleAuth(navigationAction.request.url) {
+            popup = nil
+            if let url = navigationAction.request.url { safariAuth = SafariAuth(url: url) }
+            return nil
+        }
         let child = WKWebView(frame: .zero, configuration: configuration)
         child.customUserAgent = Self.safariUserAgent
         child.uiDelegate = self
@@ -1716,7 +1810,7 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
           body: body
         });
         const j = await r.json().catch(() => ({}));
-        if (!r.ok) return JSON.stringify({ok: false, error: j.error || 'Request failed'});
+        if (!r.ok) return JSON.stringify({...j, ok: false, error: j.error || 'Request failed'});
         return JSON.stringify(j);
         """
         let raw = try await webView.callAsyncJavaScript(
