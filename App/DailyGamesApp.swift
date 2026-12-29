@@ -493,7 +493,7 @@ struct LoginView: View {
                 pin = ""
                 await board.load()
             } catch {
-                error = (error as? ScoreError)?.message ?? "Couldn't log in. Try again."
+                self.error = (error as? ScoreError)?.message ?? "Couldn't log in. Try again."
             }
             busy = false
         }
