@@ -1,5 +1,7 @@
 import SwiftUI
 import WebKit
+import AuthenticationServices
+import PhotosUI
 
 private let scoreboardURL = URL(string: "https://daily-games-scoreboard.vercel.app")!
 private let gameOrder = ["krillion", "umps", "wordle"]
@@ -58,8 +60,8 @@ struct StateResponse: Decodable {
         let max: Double?
         let lowerWins: Bool
     }
-    struct Player: Decodable { let id: String; let name: String; let hasPin: Bool? }
-    struct Me: Decodable { let id: String; let name: String }
+    struct Player: Decodable { let id: String; let name: String; let hasPin: Bool?; let avatar: String? }
+    struct Me: Decodable { let id: String; let name: String; let avatar: String?; let appleLinked: Bool? }
     struct Score: Decodable {
         let id: String
         let playerId: String
@@ -115,6 +117,9 @@ final class BoardModel: ObservableObject {
         }
     }
 
+    func avatar(of playerId: String) -> String? {
+        state?.players.first { $0.id == playerId }?.avatar
+    }
     func name(of playerId: String) -> String {
         state?.players.first { $0.id == playerId }?.name ?? playerId
     }
@@ -173,6 +178,26 @@ func gameName(_ game: String) -> String {
     case "umps": return "Ump's Count"
     case "wordle": return "Wordle"
     default: return game
+    }
+}
+
+
+struct AvatarView: View {
+    let name: String
+    let avatar: String?
+    var size: CGFloat = 32
+    var body: some View {
+        if let avatar, let comma = avatar.firstIndex(of: ","),
+           let data = Data(base64Encoded: String(avatar[avatar.index(after: comma)...])),
+           let image = UIImage(data: data) {
+            Image(uiImage: image).resizable().scaledToFill()
+                .frame(width: size, height: size).clipShape(Circle())
+        } else {
+            Text(String(name.prefix(1)))
+                .font(.subheadline.weight(.semibold))
+                .frame(width: size, height: size)
+                .background(.quaternary, in: Circle())
+        }
     }
 }
 
@@ -250,6 +275,7 @@ struct BoardView: View {
                                     HStack(spacing: 12) {
                                         Text("\(i + 1)").foregroundStyle(.secondary)
                                             .frame(width: 20).monospacedDigit()
+                                        AvatarView(name: model.name(of: t.id), avatar: model.avatar(of: t.id))
                                         Text(model.name(of: t.id)).fontWeight(i == 0 && t.total > 0 ? .bold : .regular)
                                         if state.overall.today.winnerIds.contains(t.id) && t.total > 0 {
                                             Image(systemName: "trophy.fill").foregroundStyle(.yellow).font(.footnote)
@@ -274,10 +300,7 @@ struct BoardView: View {
                                 ForEach(Array(rows(state).enumerated()), id: \.element.id) { i, row in
                                     HStack(spacing: 12) {
                                         Text("\(i + 1)").foregroundStyle(.secondary).frame(width: 20).monospacedDigit()
-                                        Text(String(row.name.prefix(1)))
-                                            .font(.subheadline.weight(.semibold))
-                                            .frame(width: 32, height: 32)
-                                            .background(.quaternary, in: Circle())
+                                        AvatarView(name: row.name, avatar: model.avatar(of: row.id))
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(row.name).fontWeight(.semibold)
                                             Text("\(row.dailyWins) daily wins · \(row.daysPlayed) days played")
@@ -430,23 +453,54 @@ struct LoginView: View {
     @State private var busy = false
     @State private var error: String?
     @State private var loggedInName: String?
+    @State private var pendingAppleToken: String?
+    @State private var photoItem: PhotosPickerItem?
+
+    private var meName: String? { loggedInName ?? board.state?.me?.name }
 
     var body: some View {
         NavigationStack {
             Form {
-                if let name = loggedInName ?? board.state?.me?.name {
+                if let name = meName {
                     Section {
-                        Label("Playing as \(name)", systemImage: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
+                        HStack(spacing: 12) {
+                            AvatarView(name: name, avatar: board.state?.me?.avatar, size: 48)
+                            Label("Playing as \(name)", systemImage: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                        }
+                        PhotosPicker(selection: $photoItem, matching: .images) {
+                            Label(board.state?.me?.avatar == nil ? "Add profile picture" : "Change profile picture",
+                                  systemImage: "photo")
+                        }
+                        if board.state?.me?.avatar != nil {
+                            Button("Remove profile picture", role: .destructive) { setAvatar(nil) }.disabled(busy)
+                        }
+                    }
+                    if board.state?.me?.appleLinked != true {
+                        Section {
+                            appleButton(label: .continue)
+                        } footer: { Text("Link Apple to log in with one tap next time.") }
+                    } else {
+                        Section { Label("Sign in with Apple linked", systemImage: "apple.logo") }
+                    }
+                    Section {
                         Button("Log out", role: .destructive) { logout() }.disabled(busy)
                     }
                 } else {
+                    Section {
+                        appleButton(label: .signIn)
+                    } footer: {
+                        Text(pendingAppleToken == nil
+                             ? "First time, pick your player and PIN below to link Apple."
+                             : "Apple verified. Pick your player, enter PIN, tap Link Apple.")
+                    }
                     Section("Who are you?") {
                         ForEach(board.state?.players ?? [], id: \.id) { player in
                             Button {
                                 selectedPlayer = player.id
                             } label: {
-                                HStack {
+                                HStack(spacing: 12) {
+                                    AvatarView(name: player.name, avatar: player.avatar)
                                     Text(player.name).foregroundStyle(.primary)
                                     if player.hasPin == true {
                                         Image(systemName: "lock.fill").font(.caption).foregroundStyle(.secondary)
@@ -468,13 +522,14 @@ struct LoginView: View {
                     }
                     if let error { Section { Text(error).foregroundStyle(.red) } }
                     Section {
-                        Button { login() } label: {
+                        Button { pendingAppleToken == nil ? login() : linkApple() } label: {
                             if busy { ProgressView().frame(maxWidth: .infinity) }
-                            else { Text("Log in").font(.headline).frame(maxWidth: .infinity) }
+                            else { Text(pendingAppleToken == nil ? "Log in" : "Link Apple").font(.headline).frame(maxWidth: .infinity) }
                         }
                         .disabled(busy || selectedPlayer.isEmpty || pin.count < 4)
                     }
                 }
+                if let error, meName != nil { Section { Text(error).foregroundStyle(.red) } }
             }
             .navigationTitle("Login")
             .task {
@@ -482,6 +537,78 @@ struct LoginView: View {
                 await board.load()
                 if selectedPlayer.isEmpty { selectedPlayer = board.state?.players.first?.id ?? "" }
             }
+            .onChange(of: photoItem) { _, item in
+                guard let item else { return }
+                Task {
+                    if let data = try? await item.loadTransferable(type: Data.self),
+                       let image = UIImage(data: data),
+                       let jpeg = image.squareJPEGData() {
+                        setAvatar("data:image/jpeg;base64," + jpeg.base64EncodedString())
+                    } else { error = "Couldn't use that photo." }
+                    photoItem = nil
+                }
+            }
+        }
+    }
+
+    private func appleButton(label: SignInWithAppleButton.Label) -> some View {
+        SignInWithAppleButton(label) { request in
+            request.requestedScopes = []
+        } onCompletion: { result in
+            switch result {
+            case .success(let auth):
+                guard let credential = auth.credential as? ASAuthorizationAppleIDCredential,
+                      let tokenData = credential.identityToken,
+                      let token = String(data: tokenData, encoding: .utf8) else {
+                    error = "Apple sign-in failed."; return
+                }
+                appleLogin(token: token)
+            case .failure(let e):
+                if (e as? ASAuthorizationError)?.code != .canceled { error = "Apple sign-in failed." }
+            }
+        }
+        .frame(height: 50)
+        .disabled(busy)
+    }
+
+    private func appleLogin(token: String) {
+        busy = true; error = nil
+        Task {
+            do {
+                loggedInName = try await web.appleLogin(token: token)
+                pendingAppleToken = nil
+                await board.load()
+            } catch let e as ScoreError where e.message.contains("link Apple") {
+                pendingAppleToken = token
+                error = nil
+            } catch {
+                self.error = (error as? ScoreError)?.message ?? "Apple sign-in failed."
+            }
+            busy = false
+        }
+    }
+
+    private func linkApple() {
+        guard let token = pendingAppleToken else { return }
+        busy = true; error = nil
+        Task {
+            do {
+                loggedInName = try await web.appleLogin(token: token, playerId: selectedPlayer, pin: pin)
+                pendingAppleToken = nil; pin = ""
+                await board.load()
+            } catch {
+                self.error = (error as? ScoreError)?.message ?? "Couldn't link Apple."
+            }
+            busy = false
+        }
+    }
+
+    private func setAvatar(_ image: String?) {
+        busy = true; error = nil
+        Task {
+            do { try await web.setAvatar(image); await board.load() }
+            catch { self.error = (error as? ScoreError)?.message ?? "Couldn't save photo." }
+            busy = false
         }
     }
 
@@ -507,6 +634,19 @@ struct LoginView: View {
             await board.load()
             busy = false
         }
+    }
+}
+
+extension UIImage {
+    func squareJPEGData() -> Data? {
+        let side = min(size.width, size.height)
+        let rect = CGRect(x: (size.width - side) / 2, y: (size.height - side) / 2, width: side, height: side)
+        guard let cg = cgImage?.cropping(to: rect) else { return nil }
+        let cropped = UIImage(cgImage: cg, scale: scale, orientation: imageOrientation)
+        let target = CGSize(width: 256, height: 256)
+        let renderer = UIGraphicsImageRenderer(size: target)
+        let resized = renderer.image { _ in cropped.draw(in: CGRect(origin: .zero, size: target)) }
+        return resized.jpegData(compressionQuality: 0.82)
     }
 }
 
@@ -759,6 +899,52 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
         if let cookies = HTTPCookieStorage.shared.cookies(for: scoreboardURL) {
             for cookie in cookies { HTTPCookieStorage.shared.deleteCookie(cookie) }
         }
+    }
+
+
+    func appleLogin(token: String, playerId: String? = nil, pin: String? = nil) async throws -> String {
+        await ensureScoreboard()
+        let js = """
+        const body = {identityToken: token};
+        if (playerId && playerId.length) { body.playerId = playerId; body.pin = pin; }
+        const r = await fetch('/api/apple-login', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(body)
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) return JSON.stringify({ok: false, error: j.error || 'Apple sign-in failed'});
+        return JSON.stringify({ok: true, name: j.me && j.me.name});
+        """
+        let raw = try await webView.callAsyncJavaScript(
+            js, arguments: ["token": token, "playerId": playerId ?? "", "pin": pin ?? ""],
+            in: nil, contentWorld: .page)
+        guard let text = raw as? String, let data = text.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { throw ScoreError(message: "Apple sign-in failed.") }
+        guard json["ok"] as? Bool == true else {
+            throw ScoreError(message: json["error"] as? String ?? "Apple sign-in failed.")
+        }
+        await syncCookies()
+        return json["name"] as? String ?? "Player"
+    }
+
+    func setAvatar(_ image: String?) async throws {
+        await ensureScoreboard()
+        let js = """
+        const r = await fetch('/api/avatar', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({image: image || null})
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) return JSON.stringify({ok: false, error: j.error || 'Could not save photo'});
+        return JSON.stringify({ok: true});
+        """
+        let raw = try await webView.callAsyncJavaScript(
+            js, arguments: ["image": image ?? ""], in: nil, contentWorld: .page)
+        guard let text = raw as? String, let data = text.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              json["ok"] as? Bool == true
+        else { throw ScoreError(message: "Couldn't save photo. Log in first.") }
     }
 
     func submitScore(game: String, score: Double) async throws {

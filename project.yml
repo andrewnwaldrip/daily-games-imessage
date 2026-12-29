@@ -8,6 +8,10 @@ targets:
     type: application
     platform: iOS
     sources: [App]
+    entitlements:
+      path: App/DailyGames.entitlements
+      properties:
+        com.apple.developer.applesignin: [Default]
     resources: [App/Assets.xcassets]
     settings:
       base:
