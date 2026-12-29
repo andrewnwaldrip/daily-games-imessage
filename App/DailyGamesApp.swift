@@ -147,10 +147,10 @@ final class BoardModel: ObservableObject {
 
     var shareText: String {
         guard let state else { return scoreboardURL.absoluteString }
-        let top = state.overall.all.prefix(3)
-            .map { "\($0.name) \(Int($0.points))" }
+        let top = state.overall.today.totals.sorted { $0.total > $1.total }
+            .map { "\(name(of: $0.id)) \(Int($0.total))" }
             .joined(separator: " · ")
-        return "Daily Games — \(top)\n\(scoreboardURL.absoluteString)"
+        return "Daily Games today — \(top)\n\(scoreboardURL.absoluteString)"
     }
 }
 
