@@ -1126,7 +1126,7 @@ struct LoginView: View {
                                                 .textSelection(.enabled)
                                             HStack(spacing: 14) {
                                                 Button("Copy") { UIPasteboard.general.string = code }
-                                                ShareLink(item: "Daily Games claim code for \(player.name): \(code) — open the app, Sign in with Apple, tap \u201cI already have a profile\u201d and enter it.") { Text("Share") }
+                                                ShareLink(item: "Daily Games claim code for \(player.name): \(code) — open the app, Sign in with Apple, tap \u{201c}I already have a profile\u{201d} and enter it.") { Text("Share") }
                                                 Button("New code") { issueClaimCode(player.id) }
                                             }
                                             .font(.footnote)
