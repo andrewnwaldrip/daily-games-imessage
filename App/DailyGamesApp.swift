@@ -18,7 +18,7 @@ struct ContentView: View {
 
     var body: some View {
         TabView(selection: $tab) {
-            BoardView(model: board) { game in
+            BoardView(model: board, web: web) { game in
                 web.open(game: game)
                 tab = 1
             }
@@ -66,6 +66,8 @@ struct StateResponse: Decodable {
         }
         let today: Today
         let all: [Row]
+        let d30: [Row]
+        let d7: [Row]
     }
     let today: String
     let games: [String: GameInfo]
@@ -162,120 +164,208 @@ func gameName(_ game: String) -> String {
 
 struct BoardView: View {
     @ObservedObject var model: BoardModel
+    @ObservedObject var web: WebViewModel
     let play: (String) -> Void
+    @State private var range = "all"
+    @State private var showLog = false
+
+    private func rows(_ state: StateResponse) -> [StateResponse.Overall.Row] {
+        switch range {
+        case "d7": return state.overall.d7
+        case "d30": return state.overall.d30
+        default: return state.overall.all
+        }
+    }
 
     var body: some View {
         NavigationStack {
             Group {
                 if let state = model.state {
-                    List {
-                        Section {
-                            ForEach(model.games, id: \.key) { game in
-                                Button { play(game.key) } label: {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 20) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(model.dateLabel)
+                                    .font(.title2.weight(.bold))
+                                Text("Play all three. Highest points wins the day.")
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                            }
+
+                            Button { showLog = true } label: {
+                                Label("Log scores", systemImage: "square.and.pencil")
+                                    .font(.headline).frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.large)
+
+                            // Daily leaderboard — always visible
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text("Today's leaderboard").font(.headline)
+                                let totals = state.overall.today.totals.sorted { $0.total > $1.total }
+                                if totals.allSatisfy({ $0.total == 0 }) {
+                                    Text("No scores yet today. Be first.")
+                                        .font(.subheadline).foregroundStyle(.secondary)
+                                }
+                                ForEach(Array(totals.enumerated()), id: \.element.id) { i, t in
                                     HStack(spacing: 12) {
-                                        Image(systemName: gameIcon(game.key))
-                                            .font(.title3)
-                                            .foregroundStyle(.indigo)
-                                            .frame(width: 32)
+                                        Text("\(i + 1)").foregroundStyle(.secondary)
+                                            .frame(width: 20).monospacedDigit()
+                                        Text(model.name(of: t.id)).fontWeight(i == 0 && t.total > 0 ? .bold : .regular)
+                                        if state.overall.today.winnerIds.contains(t.id) && t.total > 0 {
+                                            Image(systemName: "trophy.fill").foregroundStyle(.yellow).font(.footnote)
+                                        }
+                                        Spacer()
+                                        Text("\(Int(t.total)) pts").fontWeight(.semibold).monospacedDigit()
+                                    }
+                                    if i < totals.count - 1 { Divider() }
+                                }
+                            }
+                            .padding(16)
+                            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 16))
+
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text("Games").font(.headline)
+                                ForEach(model.games, id: \.key) { game in
+                                    Button { play(game.key) } label: {
+                                        HStack(spacing: 12) {
+                                            Image(systemName: gameIcon(game.key))
+                                                .font(.title3).foregroundStyle(.indigo).frame(width: 32)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(game.info.name).font(.body.weight(.semibold)).foregroundStyle(.primary)
+                                                Text(model.summary(for: game.key))
+                                                    .font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                                            }
+                                            Spacer()
+                                            Image(systemName: "chevron.right")
+                                                .font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                                        }
+                                        .padding(14).contentShape(Rectangle())
+                                        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                Text("Tap a game to play. Log in once on Play with your PIN.")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text("Standings").font(.headline)
+                                Picker("Range", selection: $range) {
+                                    Text("7 days").tag("d7")
+                                    Text("30 days").tag("d30")
+                                    Text("All time").tag("all")
+                                }
+                                .pickerStyle(.segmented)
+                                ForEach(Array(rows(state).enumerated()), id: \.element.id) { i, row in
+                                    HStack(spacing: 12) {
+                                        Text("\(i + 1)").foregroundStyle(.secondary).frame(width: 20).monospacedDigit()
+                                        Text(String(row.name.prefix(1)))
+                                            .font(.subheadline.weight(.semibold))
+                                            .frame(width: 32, height: 32)
+                                            .background(.quaternary, in: Circle())
                                         VStack(alignment: .leading, spacing: 2) {
-                                            Text(game.info.name)
-                                                .font(.body.weight(.semibold))
-                                                .foregroundStyle(.primary)
-                                            Text(model.summary(for: game.key))
-                                                .font(.subheadline)
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(2)
+                                            Text(row.name).fontWeight(.semibold)
+                                            Text("\(row.dailyWins) daily wins · \(row.daysPlayed) days played")
+                                                .font(.caption).foregroundStyle(.secondary)
                                         }
                                         Spacer()
-                                        Image(systemName: "chevron.right")
-                                            .font(.footnote.weight(.semibold))
-                                            .foregroundStyle(.tertiary)
+                                        Text("\(Int(row.points))").font(.title3.weight(.bold)).monospacedDigit()
                                     }
-                                    .padding(.vertical, 4)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        } header: {
-                            Text(model.dateLabel)
-                        } footer: {
-                            Text("Tap a game to play. Log in once on the Play tab with your PIN. When you come back from a game, the app asks for your score.")
-                        }
-
-                        let todayTotals = state.overall.today.totals
-                            .filter { $0.total > 0 }
-                            .sorted { $0.total > $1.total }
-                        if !todayTotals.isEmpty {
-                            Section("Today's points") {
-                                ForEach(todayTotals, id: \.id) { total in
-                                    HStack {
-                                        Text(model.name(of: total.id))
-                                        if state.overall.today.winnerIds.contains(total.id) {
-                                            Image(systemName: "trophy.fill")
-                                                .foregroundStyle(.yellow)
-                                                .font(.footnote)
-                                        }
-                                        Spacer()
-                                        Text("\(Int(total.total)) pts")
-                                            .fontWeight(.semibold)
-                                            .monospacedDigit()
-                                    }
+                                    if i < rows(state).count - 1 { Divider() }
                                 }
                             }
+                            .padding(16)
+                            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 16))
                         }
-
-                        Section("Standings") {
-                            ForEach(Array(state.overall.all.enumerated()), id: \.element.id) { index, row in
-                                HStack(spacing: 12) {
-                                    Text("\(index + 1)")
-                                        .foregroundStyle(.secondary)
-                                        .frame(width: 20)
-                                        .monospacedDigit()
-                                    Text(String(row.name.prefix(1)))
-                                        .font(.subheadline.weight(.semibold))
-                                        .frame(width: 32, height: 32)
-                                        .background(.quaternary, in: Circle())
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(row.name).fontWeight(.semibold)
-                                        Text("\(row.dailyWins) daily win\(row.dailyWins == 1 ? "" : "s") · \(row.daysPlayed) day\(row.daysPlayed == 1 ? "" : "s") played")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    Text("\(Int(row.points))")
-                                        .font(.title3.weight(.bold))
-                                        .monospacedDigit()
-                                }
-                                .padding(.vertical, 2)
-                            }
-                        }
+                        .padding(16)
                     }
-                    .listStyle(.insetGrouped)
                 } else if model.loadFailed {
                     ContentUnavailableView {
                         Label("Couldn't load the board", systemImage: "wifi.slash")
                     } description: {
                         Text("Check your connection and try again.")
                     } actions: {
-                        Button("Retry") { Task { await model.load() } }
-                            .buttonStyle(.borderedProminent)
+                        Button("Retry") { Task { await model.load() } }.buttonStyle(.borderedProminent)
                     }
                 } else {
-                    ProgressView("Loading…")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    ProgressView("Loading…").frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
             .navigationTitle("Daily Games")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    ShareLink(item: model.shareText) {
-                        Image(systemName: "square.and.arrow.up")
-                    }
-                    .accessibilityLabel("Share board")
+                    ShareLink(item: model.shareText) { Image(systemName: "square.and.arrow.up") }
+                        .accessibilityLabel("Share board")
                 }
             }
             .task { await model.load() }
             .refreshable { await model.load() }
+            .sheet(isPresented: $showLog) {
+                LogScoresSheet(web: web) { Task { await model.load() } }
+                    .presentationDetents([.large])
+            }
+        }
+    }
+}
+
+struct LogScoresSheet: View {
+    @ObservedObject var web: WebViewModel
+    let onSaved: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var krillion = ""
+    @State private var umps = ""
+    @State private var wordle = 0 // 0 = skip, 1-6, 7 = X
+    @State private var saving = false
+    @State private var status: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Krillion (out of 700)") {
+                    TextField("270", text: $krillion).keyboardType(.numberPad)
+                }
+                Section("Ump's Count (out of 50)") {
+                    TextField("47.04", text: $umps).keyboardType(.decimalPad)
+                }
+                Section("Wordle") {
+                    Picker("Guesses", selection: $wordle) {
+                        Text("Skip").tag(0)
+                        ForEach(1...6, id: \.self) { Text("\($0)").tag($0) }
+                        Text("X").tag(7)
+                    }.pickerStyle(.segmented)
+                }
+                if let status { Section { Text(status).foregroundStyle(.secondary) } }
+                Section {
+                    Button { save() } label: {
+                        if saving { ProgressView().frame(maxWidth: .infinity) }
+                        else { Text("Save scores").font(.headline).frame(maxWidth: .infinity) }
+                    }
+                    .disabled(saving || (krillion.isEmpty && umps.isEmpty && wordle == 0))
+                } footer: {
+                    Text("Leave a game blank to skip it. Uses your PIN login from the Play tab.")
+                }
+            }
+            .navigationTitle("Log scores")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+        }
+    }
+
+    private func save() {
+        saving = true; status = nil
+        Task {
+            var done: [String] = []
+            do {
+                if let v = Double(krillion) { try await web.submitScore(game: "krillion", score: v); done.append("Krillion") }
+                if let v = Double(umps.replacingOccurrences(of: ",", with: ".")) { try await web.submitScore(game: "umps", score: v); done.append("Ump's Count") }
+                if wordle > 0 { try await web.submitScore(game: "wordle", score: Double(wordle)); done.append("Wordle") }
+                status = "Saved: " + done.joined(separator: ", ")
+                onSaved()
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                dismiss()
+            } catch {
+                status = (error as? ScoreError)?.message ?? "Couldn't save. Log in with your PIN on Play, then try again."
+            }
+            saving = false
         }
     }
 }
@@ -546,8 +636,15 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
     /// in the web view is used. Two steps, same as the site: read-batch
     /// issues a signed preview token, submit-batch confirms the score.
     func submitScore(game: String, score: Double) async throws {
-        guard let webView, let url = webView.url, isScoreboard(url) else {
-            throw ScoreError(message: "Go back to the scoreboard first, then save.")
+        guard let webView else {
+            throw ScoreError(message: "Open the Play tab and log in with your PIN first, then save.")
+        }
+        if webView.url.map({ !isScoreboard($0) }) ?? true {
+            webView.load(URLRequest(url: scoreboardURL))
+            for _ in 0..<50 {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                if !webView.isLoading, let u = webView.url, isScoreboard(u) { break }
+            }
         }
         let js = """
         const read = await fetch('/api/read-batch', {
