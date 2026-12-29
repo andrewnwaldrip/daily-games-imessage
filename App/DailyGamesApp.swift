@@ -3,6 +3,7 @@ import UIKit
 import WebKit
 import AuthenticationServices
 import PhotosUI
+import StoreKit
 
 private let scoreboardURL = URL(string: "https://daily-games-scoreboard.vercel.app")!
 private let gameOrder = ["krillion", "umps", "wordle"]
@@ -24,7 +25,9 @@ struct ContentView: View {
     var body: some View {
         TabView(selection: $tab) {
             BoardView(model: board, web: web) { game in
-                web.open(game: game)
+                let info = board.state?.games[game]
+                web.open(game: game, name: info?.name ?? gameName(game),
+                         url: info.flatMap { URL(string: $0.url) })
                 playingGame = ScorePrompt(game: game)
             }
             .tabItem { Label("Board", systemImage: "list.number") }
@@ -55,7 +58,8 @@ struct ContentView: View {
             Task { await board.load() }
         }
         .sheet(item: $promptGame) { prompt in
-            ScoreSheet(game: prompt.game, model: web) {
+            ScoreSheet(game: prompt.game, name: board.state?.games[prompt.game]?.name ?? gameName(prompt.game),
+                       groupId: board.selectedGroupId, model: web) {
                 Task { await board.load() }
             }
             .presentationDetents([.medium])
@@ -71,6 +75,7 @@ struct StateResponse: Decodable {
         let url: String
         let max: Double?
         let lowerWins: Bool
+        let custom: Bool?
     }
     struct Player: Decodable { let id: String; let name: String; let hasPin: Bool?; let avatar: String? }
     struct Me: Decodable { let id: String; let name: String; let avatar: String?; let appleLinked: Bool? }
@@ -98,8 +103,17 @@ struct StateResponse: Decodable {
         let d30: [Row]
         let d7: [Row]
     }
+    struct GroupInfo: Decodable, Identifiable {
+        struct GroupGame: Decodable { let id: String; let name: String; let url: String
+            let max: Double?; let lowerWins: Bool; let custom: Bool? }
+        let id: String; let name: String; let ownerId: String
+        let memberCount: Int; let isMember: Bool; let isOwner: Bool
+        let code: String?; let games: [GroupGame]
+    }
     let today: String
     let me: Me?
+    let group: GroupInfo?
+    let groups: [GroupInfo]?
     let games: [String: GameInfo]
     let players: [Player]
     let todayScores: [Score]
@@ -110,10 +124,21 @@ struct StateResponse: Decodable {
 final class BoardModel: ObservableObject {
     @Published var state: StateResponse?
     @Published var loadFailed = false
+    @Published var selectedGroupId: String =
+        UserDefaults.standard.string(forKey: "dg-group") ?? "main"
+
+    func selectGroup(_ id: String) {
+        selectedGroupId = id
+        UserDefaults.standard.set(id, forKey: "dg-group")
+        Task { await load() }
+    }
 
     func load() async {
         do {
-            let url = scoreboardURL.appendingPathComponent("api/state")
+            var comps = URLComponents(url: scoreboardURL.appendingPathComponent("api/state"),
+                                      resolvingAgainstBaseURL: false)!
+            comps.queryItems = [URLQueryItem(name: "group", value: selectedGroupId)]
+            let url = comps.url!
             let (data, _) = try await URLSession.shared.data(from: url)
             state = try JSONDecoder().decode(StateResponse.self, from: data)
             loadFailed = false
@@ -124,9 +149,11 @@ final class BoardModel: ObservableObject {
 
     var games: [(key: String, info: StateResponse.GameInfo)] {
         guard let state else { return [] }
-        return gameOrder.compactMap { key in
-            state.games[key].map { (key, $0) }
+        // Group lineup order from the server; built-ins first for main.
+        if let order = state.group?.games.map(\.id), !order.isEmpty {
+            return order.compactMap { key in state.games[key].map { (key, $0) } }
         }
+        return gameOrder.compactMap { key in state.games[key].map { (key, $0) } }
     }
 
     func avatar(of playerId: String) -> String? {
@@ -137,9 +164,10 @@ final class BoardModel: ObservableObject {
     }
 
     func scores(for game: String) -> [StateResponse.Score] {
-        (state?.todayScores ?? [])
+        let lower = state?.games[game]?.lowerWins ?? false
+        return (state?.todayScores ?? [])
             .filter { $0.game == game && $0.score != nil }
-            .sorted { ($0.score ?? 0) > ($1.score ?? 0) }
+            .sorted { lower ? ($0.score ?? 0) < ($1.score ?? 0) : ($0.score ?? 0) > ($1.score ?? 0) }
     }
 
     func summary(for game: String) -> String {
@@ -162,7 +190,8 @@ final class BoardModel: ObservableObject {
         let top = state.overall.today.totals.sorted { $0.total > $1.total }
             .map { "\(name(of: $0.id)) \(Int($0.total))" }
             .joined(separator: " · ")
-        return "Daily Games today — \(top)\n\(scoreboardURL.absoluteString)"
+        let gname = state.group.map { " (\($0.name))" } ?? ""
+        return "Daily Games today\(gname) — \(top)\n\(scoreboardURL.absoluteString)"
     }
 }
 
@@ -221,6 +250,7 @@ struct BoardView: View {
     let play: (String) -> Void
     @State private var range = "all"
     @State private var showLog = false
+    @State private var groupSheet: GroupSheetKind?
 
     private func rows(_ state: StateResponse) -> [StateResponse.Overall.Row] {
         switch range {
@@ -239,9 +269,54 @@ struct BoardView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(model.dateLabel)
                                     .font(.title2.weight(.bold))
-                                Text("Play all three. Highest points wins the day.")
+                                Text("Play every game. Highest points wins the day.")
                                     .font(.subheadline).foregroundStyle(.secondary)
                             }
+
+                            // Group switcher: multiple groups, create/join
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack {
+                                    Text("Group").font(.headline)
+                                    Spacer()
+                                    Menu {
+                                        Button("Create group") { groupSheet = .create }
+                                        Button("Join with code") { groupSheet = .join }
+                                        if state.group?.isOwner == true {
+                                            Button("Add game") { groupSheet = .addGame }
+                                        }
+                                    } label: {
+                                        Image(systemName: "plus.circle.fill").font(.title3)
+                                    }
+                                    .accessibilityLabel("Group options")
+                                }
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        ForEach(state.groups ?? [], id: \.id) { g in
+                                            Button { model.selectGroup(g.id) } label: {
+                                                Text("\(g.name) · \(g.memberCount)")
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .padding(.horizontal, 12).padding(.vertical, 7)
+                                                    .background(g.id == model.selectedGroupId
+                                                                ? Color.indigo : Color.secondary.opacity(0.15),
+                                                                in: Capsule())
+                                                    .foregroundStyle(g.id == model.selectedGroupId
+                                                                     ? .white : .primary)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
+                                if let code = state.group?.code {
+                                    Text("Invite code: \(code)").font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                }
+                                if state.me == nil {
+                                    Text("Log in on the Login tab to create or join a group.")
+                                        .font(.footnote).foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(16)
+                            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 16))
 
                             Button { showLog = true } label: {
                                 Label("Log scores", systemImage: "square.and.pencil")
@@ -351,38 +426,49 @@ struct BoardView: View {
             .task { await model.load() }
             .refreshable { await model.load() }
             .sheet(isPresented: $showLog) {
-                LogScoresSheet(web: web) { Task { await model.load() } }
+                LogScoresSheet(board: model, web: web) { Task { await model.load() } }
                     .presentationDetents([.large])
+            }
+            .sheet(item: $groupSheet) { kind in
+                GroupSheet(kind: kind, board: model, web: web)
+                    .presentationDetents([.medium])
             }
         }
     }
 }
 
 struct LogScoresSheet: View {
+    @ObservedObject var board: BoardModel
     @ObservedObject var web: WebViewModel
     let onSaved: () -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var krillion = ""
-    @State private var umps = ""
+    @State private var values: [String: String] = [:]
     @State private var wordle = 0 // 0 = skip, 1-6, 7 = X
     @State private var saving = false
     @State private var status: String?
 
+    private var hasInput: Bool {
+        wordle > 0 || values.values.contains { Double($0.replacingOccurrences(of: ",", with: ".")) != nil }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                Section("Krillion (out of 700)") {
-                    TextField("270", text: $krillion).keyboardType(.numberPad)
-                }
-                Section("Ump's Count (out of 50)") {
-                    TextField("47.04", text: $umps).keyboardType(.decimalPad)
-                }
-                Section("Wordle") {
-                    Picker("Guesses", selection: $wordle) {
-                        Text("Skip").tag(0)
-                        ForEach(1...6, id: \.self) { Text("\($0)").tag($0) }
-                        Text("X").tag(7)
-                    }.pickerStyle(.segmented)
+                ForEach(board.games, id: \.key) { game in
+                    Section(game.info.name + (game.info.max.map { " (out of \(Int($0)))" } ?? "")) {
+                        if game.key == "wordle" {
+                            Picker("Guesses", selection: $wordle) {
+                                Text("Skip").tag(0)
+                                ForEach(1...6, id: \.self) { Text("\($0)").tag($0) }
+                                Text("X").tag(7)
+                            }.pickerStyle(.segmented)
+                        } else {
+                            TextField("Score", text: Binding(
+                                get: { values[game.key] ?? "" },
+                                set: { values[game.key] = $0 }))
+                                .keyboardType(.decimalPad)
+                        }
+                    }
                 }
                 if let status { Section { Text(status).foregroundStyle(.secondary) } }
                 Section {
@@ -390,9 +476,9 @@ struct LogScoresSheet: View {
                         if saving { ProgressView().frame(maxWidth: .infinity) }
                         else { Text("Save scores").font(.headline).frame(maxWidth: .infinity) }
                     }
-                    .disabled(saving || (krillion.isEmpty && umps.isEmpty && wordle == 0))
+                    .disabled(saving || !hasInput)
                 } footer: {
-                    Text("Leave a game blank to skip it. Uses your PIN login from the Login tab.")
+                    Text("Leave a game blank to skip it. Saving again replaces today's score.")
                 }
             }
             .navigationTitle("Log scores")
@@ -406,17 +492,195 @@ struct LogScoresSheet: View {
         Task {
             var done: [String] = []
             do {
-                if let v = Double(krillion) { try await web.submitScore(game: "krillion", score: v); done.append("Krillion") }
-                if let v = Double(umps.replacingOccurrences(of: ",", with: ".")) { try await web.submitScore(game: "umps", score: v); done.append("Ump's Count") }
-                if wordle > 0 { try await web.submitScore(game: "wordle", score: Double(wordle)); done.append("Wordle") }
+                for game in board.games {
+                    if game.key == "wordle" {
+                        if wordle > 0 {
+                            try await web.submitScore(game: game.key, score: Double(wordle),
+                                                      groupId: board.selectedGroupId)
+                            done.append(game.info.name)
+                        }
+                    } else if let raw = values[game.key],
+                              let v = Double(raw.replacingOccurrences(of: ",", with: ".")) {
+                        try await web.submitScore(game: game.key, score: v,
+                                                  groupId: board.selectedGroupId)
+                        done.append(game.info.name)
+                    }
+                }
                 status = "Saved: " + done.joined(separator: ", ")
                 onSaved()
                 try? await Task.sleep(nanoseconds: 700_000_000)
                 dismiss()
             } catch {
-                status = (error as? ScoreError)?.message ?? "Couldn't save. Log in with your PIN on the Login tab, then try again."
+                status = (error as? ScoreError)?.message ?? "Couldn't save. Log in on the Login tab, then try again."
             }
             saving = false
+        }
+    }
+}
+
+enum GroupSheetKind: String, Identifiable {
+    case create, join, addGame
+    var id: String { rawValue }
+}
+
+struct GroupSheet: View {
+    let kind: GroupSheetKind
+    @ObservedObject var board: BoardModel
+    @ObservedObject var web: WebViewModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var code = ""
+    @State private var url = "https://"
+    @State private var lowerWins = false
+    @State private var maxScore = ""
+    @State private var busy = false
+    @State private var error: String?
+
+    private var title: String {
+        switch kind {
+        case .create: return "Create group"
+        case .join: return "Join group"
+        case .addGame: return "Add game"
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                switch kind {
+                case .create:
+                    Section { TextField("Group name", text: $name) }
+                    footerText("Starts with Krillion, Ump's Count, and Wordle. Add your own games after. Share the invite code with friends.")
+                case .join:
+                    Section { TextField("Invite code", text: $code)
+                        .textInputAutocapitalization(.characters).autocorrectionDisabled() }
+                case .addGame:
+                    Section {
+                        TextField("Game name", text: $name)
+                        TextField("Game link", text: $url)
+                            .keyboardType(.URL).textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Toggle("Lower score wins", isOn: $lowerWins)
+                        TextField("Max score (optional)", text: $maxScore)
+                            .keyboardType(.decimalPad)
+                    }
+                    footerText("Any daily game with a link works. Scores are typed in after playing.")
+                }
+                if let error { Section { Text(error).foregroundStyle(.red) } }
+                Section {
+                    Button { submit() } label: {
+                        if busy { ProgressView().frame(maxWidth: .infinity) }
+                        else { Text(title).font(.headline).frame(maxWidth: .infinity) }
+                    }
+                    .disabled(busy || (kind == .join ? code.isEmpty : name.isEmpty))
+                }
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+        }
+    }
+
+    private func footerText(_ text: String) -> some View {
+        Section { Text(text).font(.footnote).foregroundStyle(.secondary) }
+    }
+
+    private func submit() {
+        busy = true; error = nil
+        Task {
+            do {
+                switch kind {
+                case .create:
+                    let id = try await web.createGroup(name: name)
+                    board.selectGroup(id)
+                case .join:
+                    let id = try await web.joinGroup(code: code)
+                    board.selectGroup(id)
+                case .addGame:
+                    try await web.addGame(groupId: board.selectedGroupId, name: name,
+                                          url: url, lowerWins: lowerWins,
+                                          max: Double(maxScore))
+                    await board.load()
+                }
+                dismiss()
+            } catch {
+                self.error = (error as? ScoreError)?.message ?? "Something went wrong. Log in first, then try again."
+            }
+            busy = false
+        }
+    }
+}
+
+// MARK: - Tip jar
+// Consumable IAPs. Create these in App Store Connect (Monetization >
+// In-App Purchases) with matching IDs/prices; until then the tiers show
+// as placeholders and no purchase can start.
+struct TipJarView: View {
+    static let productIds = ["com.drewhou.dailygames.tip.small",
+                             "com.drewhou.dailygames.tip.medium",
+                             "com.drewhou.dailygames.tip.large"]
+    @State private var products: [Product] = []
+    @State private var status: String?
+    @State private var buying: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Enjoying Daily Games? Tips keep it running. No features locked, ever.")
+                .font(.footnote).foregroundStyle(.secondary)
+            if products.isEmpty {
+                HStack(spacing: 8) {
+                    ForEach(["$0.99", "$2.99", "$4.99"], id: \.self) { price in
+                        Text(price).font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity).padding(.vertical, 8)
+                            .background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Text("Tip jar coming soon.").font(.footnote).foregroundStyle(.secondary)
+            } else {
+                HStack(spacing: 8) {
+                    ForEach(products, id: \.id) { product in
+                        Button { buy(product) } label: {
+                            if buying == product.id { ProgressView().frame(maxWidth: .infinity) }
+                            else {
+                                Text(product.displayPrice).font(.subheadline.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(buying != nil)
+                    }
+                }
+            }
+            if let status { Text(status).font(.footnote).foregroundStyle(.secondary) }
+        }
+        .task { await loadProducts() }
+    }
+
+    private func loadProducts() async {
+        products = (try? await Product.products(for: Self.productIds))?
+            .sorted { $0.price < $1.price } ?? []
+    }
+
+    private func buy(_ product: Product) {
+        buying = product.id; status = nil
+        Task {
+            do {
+                let result = try await product.purchase()
+                switch result {
+                case .success(let verification):
+                    if case .verified(let transaction) = verification {
+                        await transaction.finish()
+                        status = "Thank you!"
+                    } else { status = "Purchase couldn't be verified." }
+                case .userCancelled: break
+                case .pending: status = "Purchase pending approval."
+                @unknown default: break
+                }
+            } catch {
+                status = "Purchase failed. Try again later."
+            }
+            buying = nil
         }
     }
 }
@@ -487,6 +751,8 @@ struct LoginView: View {
     @State private var loggedInName: String?
     @State private var pendingAppleToken: String?
     @State private var photoItem: PhotosPickerItem?
+    @State private var newName = ""
+    @State private var newPin = 
 
     private var meName: String? { loggedInName ?? board.state?.me?.name }
 
@@ -562,6 +828,23 @@ struct LoginView: View {
                     }
                 }
                 if let error, meName != nil { Section { Text(error).foregroundStyle(.red) } }
+                if meName == nil {
+                    Section("New here?") {
+                        TextField("Your name", text: $newName)
+                            .textInputAutocapitalization(.words)
+                        SecureField("PIN (4-6 digits)", text: $newPin)
+                            .keyboardType(.numberPad)
+                        Button { signup() } label: {
+                            Text("Create account").font(.headline).frame(maxWidth: .infinity)
+                        }
+                        .disabled(busy || newName.isEmpty || newPin.count < 4)
+                        Button { loginByName() } label: {
+                            Text("Log in with name + PIN").frame(maxWidth: .infinity)
+                        }
+                        .disabled(busy || newName.isEmpty || newPin.count < 4)
+                    }
+                }
+                Section("Tip jar") { TipJarView() }
             }
             .navigationTitle("Login")
             .task {
@@ -658,6 +941,34 @@ struct LoginView: View {
         }
     }
 
+    private func signup() {
+        busy = true; error = nil
+        Task {
+            do {
+                loggedInName = try await web.signup(name: newName, pin: newPin)
+                newPin = ""
+                await board.load()
+            } catch {
+                self.error = (error as? ScoreError)?.message ?? "Couldn't create the account."
+            }
+            busy = false
+        }
+    }
+
+    private func loginByName() {
+        busy = true; error = nil
+        Task {
+            do {
+                loggedInName = try await web.loginName(name: newName, pin: newPin)
+                newPin = ""
+                await board.load()
+            } catch {
+                self.error = (error as? ScoreError)?.message ?? "Wrong name or PIN."
+            }
+            busy = false
+        }
+    }
+
     private func logout() {
         busy = true; error = nil
         Task {
@@ -684,6 +995,8 @@ extension UIImage {
 
 struct ScoreSheet: View {
     let game: String
+    var name: String = ""
+    var groupId: String = "main"
     @ObservedObject var model: WebViewModel
     let onSaved: () -> Void
 
@@ -716,7 +1029,7 @@ struct ScoreSheet: View {
                     Label("Saved", systemImage: "checkmark.circle.fill")
                         .font(.title3.weight(.semibold))
                         .foregroundStyle(.green)
-                    Text("Your \(gameName(game)) score is on the board.")
+                    Text("Your \(name.isEmpty ? gameName(game) : name) score is on the board.")
                         .foregroundStyle(.secondary)
                     Button("Done") { dismiss() }
                         .buttonStyle(.borderedProminent)
@@ -766,7 +1079,7 @@ struct ScoreSheet: View {
                 Spacer()
             }
             .padding()
-            .navigationTitle("Log \(gameName(game))")
+            .navigationTitle("Log \(name.isEmpty ? gameName(game) : name)")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear { if game != "wordle" { focused = true } }
         }
@@ -778,7 +1091,7 @@ struct ScoreSheet: View {
         error = nil
         Task {
             do {
-                try await model.submitScore(game: game, score: score)
+                try await model.submitScore(game: game, score: score, groupId: groupId)
                 saved = true
                 onSaved()
                 model.webView.reload()
@@ -845,10 +1158,11 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
         "wordle": URL(string: "https://www.nytimes.com/games/wordle/index.html")!,
     ]
 
-    func open(game: String) {
-        guard let url = Self.gameURLs[game] else { return }
+    func open(game: String, name: String? = nil, url: URL? = nil) {
+        guard let url = url ?? Self.gameURLs[game] else { return }
         pendingGame = game
         lastPlayedGame = game
+        pageLabel = name ?? gameName(game)
         webView.load(URLRequest(url: url))
     }
 
@@ -871,6 +1185,8 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
         if let game = game(for: url) {
             pendingGame = game
             pageLabel = gameName(game)
+        } else if pendingGame != nil, !isScoreboard(url) {
+            // Custom game site: keep the label set by open().
         } else if isScoreboard(url) {
             pageLabel = "Scoreboard"
             pendingGame = nil
@@ -1010,48 +1326,68 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
         else { throw ScoreError(message: "Couldn't save photo. Log in first.") }
     }
 
-    func submitScore(game: String, score: Double) async throws {
+    /// POST JSON to the scoreboard API through the web view so the PIN
+    /// session cookie is used. Returns parsed JSON object.
+    func apiPost(_ path: String, _ payload: [String: Any]) async throws -> [String: Any] {
         await ensureScoreboard()
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        let body = String(data: data, encoding: .utf8) ?? "{}"
         let js = """
-        const read = await fetch('/api/read-batch', {
+        const r = await fetch(path, {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({items: [{type: 'share-text', text: game, game: game}]})
+          body: body
         });
-        const readJson = await read.json().catch(() => ({}));
-        if (!read.ok) return JSON.stringify({ok: false, error: readJson.error || 'Log in first'});
-        const token = readJson.results && readJson.results[0] && readJson.results[0].token;
-        if (!token) return JSON.stringify({ok: false, error: 'Could not start the save. Try again.'});
-        const submit = await fetch('/api/submit-batch', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({items: [{token: token, game: game, manualScore: score}]})
-        });
-        const submitJson = await submit.json().catch(() => ({}));
-        if (!submit.ok) return JSON.stringify({ok: false, error: submitJson.error || 'Save failed'});
-        const result = submitJson.results && submitJson.results[0];
-        if (!result || !result.ok) return JSON.stringify({ok: false, error: (result && result.error) || 'Save failed'});
-        return JSON.stringify({ok: true});
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) return JSON.stringify({ok: false, error: j.error || 'Request failed'});
+        return JSON.stringify(j);
         """
         let raw = try await webView.callAsyncJavaScript(
-            js,
-            arguments: ["game": game, "score": score],
-            in: nil,
-            contentWorld: .page
-        )
-        guard let text = raw as? String,
-              let data = text.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
-            throw ScoreError(message: "Couldn't save. Try again.")
+            js, arguments: ["path": path, "body": body], in: nil, contentWorld: .page)
+        guard let text = raw as? String, let d = text.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any]
+        else { throw ScoreError(message: "Request failed. Try again.") }
+        if json["ok"] as? Bool == false {
+            throw ScoreError(message: json["error"] as? String ?? "Request failed.")
         }
-        if json["ok"] as? Bool != true {
-            let message = json["error"] as? String ?? "Couldn't save."
-            throw ScoreError(message: message == "Log in first"
-                ? "Log in with your PIN on the Login tab first, then save."
-                : message)
-        }
+        return json
     }
+
+    func createGroup(name: String) async throws -> String {
+        let json = try await apiPost("/api/groups", ["name": name])
+        guard let group = json["group"] as? [String: Any], let id = group["id"] as? String
+        else { throw ScoreError(message: "Couldn't create the group.") }
+        return id
+    }
+    func joinGroup(code: String) async throws -> String {
+        let json = try await apiPost("/api/groups/join", ["code": code])
+        guard let group = json["group"] as? [String: Any], let id = group["id"] as? String
+        else { throw ScoreError(message: "Couldn't join that group.") }
+        return id
+    }
+    func addGame(groupId: String, name: String, url: String,
+                 lowerWins: Bool, max: Double?) async throws {
+        var payload: [String: Any] = ["groupId": groupId, "name": name,
+                                      "url": url, "lowerWins": lowerWins]
+        if let max { payload["max"] = max }
+        _ = try await apiPost("/api/groups/games", payload)
+    }
+    func signup(name: String, pin: String) async throws -> String {
+        let json = try await apiPost("/api/signup", ["name": name, "pin": pin])
+        await syncCookies()
+        return (json["me"] as? [String: Any])?["name"] as? String ?? name
+    }
+    func loginName(name: String, pin: String) async throws -> String {
+        let json = try await apiPost("/api/login-name", ["name": name, "pin": pin])
+        await syncCookies()
+        return (json["me"] as? [String: Any])?["name"] as? String ?? name
+    }
+
+    func submitScore(game: String, score: Double, groupId: String = "main") async throws {
+        _ = try await apiPost("/api/manual-score",
+                              ["groupId": groupId, "game": game, "score": score])
+    }
+
 }
 
 struct WebView: UIViewRepresentable {
