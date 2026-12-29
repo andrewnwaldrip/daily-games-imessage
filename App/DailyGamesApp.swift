@@ -13,6 +13,8 @@ struct DailyGamesApp: App {
 
 struct ContentView: View {
     @State private var tab = 0
+    @State private var playingGame: ScorePrompt?
+    @State private var promptGame: ScorePrompt?
     @StateObject private var board = BoardModel()
     @StateObject private var web = WebViewModel()
 
@@ -20,18 +22,30 @@ struct ContentView: View {
         TabView(selection: $tab) {
             BoardView(model: board, web: web) { game in
                 web.open(game: game)
-                tab = 1
+                playingGame = ScorePrompt(game: game)
             }
             .tabItem { Label("Board", systemImage: "list.number") }
             .tag(0)
 
-            PlayView(model: web) {
-                Task { await board.load() }
-            }
-            .tabItem { Label("Play", systemImage: "gamecontroller") }
+            LoginView(board: board, web: web)
+            .tabItem { Label("Login", systemImage: "person.crop.circle") }
             .tag(1)
         }
         .tint(.indigo)
+        .fullScreenCover(item: $playingGame, onDismiss: {
+            if let game = web.lastPlayedGame {
+                web.lastPlayedGame = nil
+                promptGame = ScorePrompt(game: game)
+            }
+        }) { playing in
+            GameView(model: web, game: playing.game)
+        }
+        .sheet(item: $promptGame) { prompt in
+            ScoreSheet(game: prompt.game, model: web) {
+                Task { await board.load() }
+            }
+            .presentationDetents([.medium])
+        }
     }
 }
 
@@ -44,7 +58,8 @@ struct StateResponse: Decodable {
         let max: Double?
         let lowerWins: Bool
     }
-    struct Player: Decodable { let id: String; let name: String }
+    struct Player: Decodable { let id: String; let name: String; let hasPin: Bool? }
+    struct Me: Decodable { let id: String; let name: String }
     struct Score: Decodable {
         let id: String
         let playerId: String
@@ -70,6 +85,7 @@ struct StateResponse: Decodable {
         let d7: [Row]
     }
     let today: String
+    let me: Me?
     let games: [String: GameInfo]
     let players: [Player]
     let todayScores: [Score]
@@ -197,6 +213,31 @@ struct BoardView: View {
                             .buttonStyle(.borderedProminent)
                             .controlSize(.large)
 
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text("Games").font(.headline)
+                                ForEach(model.games, id: \.key) { game in
+                                    Button { play(game.key) } label: {
+                                        HStack(spacing: 12) {
+                                            Image(systemName: gameIcon(game.key))
+                                                .font(.title3).foregroundStyle(.indigo).frame(width: 32)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(game.info.name).font(.body.weight(.semibold)).foregroundStyle(.primary)
+                                                Text(model.summary(for: game.key))
+                                                    .font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                                            }
+                                            Spacer()
+                                            Image(systemName: "chevron.right")
+                                                .font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                                        }
+                                        .padding(14).contentShape(Rectangle())
+                                        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                Text("Tap a game to play. Log in once on the Login tab with your PIN.")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+
                             // Daily leaderboard — always visible
                             VStack(alignment: .leading, spacing: 10) {
                                 Text("Today's leaderboard").font(.headline)
@@ -221,31 +262,6 @@ struct BoardView: View {
                             }
                             .padding(16)
                             .background(.background.secondary, in: RoundedRectangle(cornerRadius: 16))
-
-                            VStack(alignment: .leading, spacing: 10) {
-                                Text("Games").font(.headline)
-                                ForEach(model.games, id: \.key) { game in
-                                    Button { play(game.key) } label: {
-                                        HStack(spacing: 12) {
-                                            Image(systemName: gameIcon(game.key))
-                                                .font(.title3).foregroundStyle(.indigo).frame(width: 32)
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(game.info.name).font(.body.weight(.semibold)).foregroundStyle(.primary)
-                                                Text(model.summary(for: game.key))
-                                                    .font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
-                                            }
-                                            Spacer()
-                                            Image(systemName: "chevron.right")
-                                                .font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
-                                        }
-                                        .padding(14).contentShape(Rectangle())
-                                        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                                Text("Tap a game to play. Log in once on Play with your PIN.")
-                                    .font(.footnote).foregroundStyle(.secondary)
-                            }
 
                             VStack(alignment: .leading, spacing: 10) {
                                 Text("Standings").font(.headline)
@@ -341,7 +357,7 @@ struct LogScoresSheet: View {
                     }
                     .disabled(saving || (krillion.isEmpty && umps.isEmpty && wordle == 0))
                 } footer: {
-                    Text("Leave a game blank to skip it. Uses your PIN login from the Play tab.")
+                    Text("Leave a game blank to skip it. Uses your PIN login from the Login tab.")
                 }
             }
             .navigationTitle("Log scores")
@@ -363,67 +379,133 @@ struct LogScoresSheet: View {
                 try? await Task.sleep(nanoseconds: 700_000_000)
                 dismiss()
             } catch {
-                status = (error as? ScoreError)?.message ?? "Couldn't save. Log in with your PIN on Play, then try again."
+                status = (error as? ScoreError)?.message ?? "Couldn't save. Log in with your PIN on the Login tab, then try again."
             }
             saving = false
         }
     }
 }
 
-// MARK: - Play
+// MARK: - Game + Login
 
 struct ScorePrompt: Identifiable {
     let game: String
     var id: String { game }
 }
 
-struct PlayView: View {
+struct GameView: View {
     @ObservedObject var model: WebViewModel
-    let onScoreSaved: () -> Void
+    let game: String
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 20) {
-                Button { model.webView?.goBack() } label: {
-                    Image(systemName: "chevron.left")
-                }
-                .disabled(!model.canGoBack)
-                .accessibilityLabel("Back")
-
-                Button { model.webView?.goForward() } label: {
-                    Image(systemName: "chevron.right")
-                }
-                .disabled(!model.canGoForward)
-                .accessibilityLabel("Forward")
-
+                Button { dismiss() } label: { Image(systemName: "xmark") }
+                    .accessibilityLabel("Close game")
+                Button { model.webView.goBack() } label: { Image(systemName: "chevron.left") }
+                    .disabled(!model.canGoBack).accessibilityLabel("Back")
+                Button { model.webView.goForward() } label: { Image(systemName: "chevron.right") }
+                    .disabled(!model.canGoForward).accessibilityLabel("Forward")
                 Spacer()
-
-                Text(model.pageLabel)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-
+                Text(model.pageLabel).font(.subheadline.weight(.semibold)).lineLimit(1)
                 Spacer()
-
-                Button { model.goHome() } label: {
-                    Image(systemName: "house")
-                }
-                .accessibilityLabel("Scoreboard home")
-
-                Button { model.webView?.reload() } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .accessibilityLabel("Reload")
+                Button { model.webView.reload() } label: { Image(systemName: "arrow.clockwise") }
+                    .accessibilityLabel("Reload")
             }
             .font(.body.weight(.semibold))
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 16).padding(.vertical, 10)
             .background(.bar)
             Divider()
             WebView(model: model)
         }
-        .sheet(item: $model.prompt) { prompt in
-            ScoreSheet(game: prompt.game, model: model, onSaved: onScoreSaved)
-                .presentationDetents([.medium])
+    }
+}
+
+struct LoginView: View {
+    @ObservedObject var board: BoardModel
+    @ObservedObject var web: WebViewModel
+    @State private var selectedPlayer = ""
+    @State private var pin = ""
+    @State private var busy = false
+    @State private var error: String?
+    @State private var loggedInName: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let name = loggedInName ?? board.state?.me?.name {
+                    Section {
+                        Label("Playing as \(name)", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                        Button("Log out", role: .destructive) { logout() }.disabled(busy)
+                    }
+                } else {
+                    Section("Who are you?") {
+                        ForEach(board.state?.players ?? [], id: \.id) { player in
+                            Button {
+                                selectedPlayer = player.id
+                            } label: {
+                                HStack {
+                                    Text(player.name).foregroundStyle(.primary)
+                                    if player.hasPin == true {
+                                        Image(systemName: "lock.fill").font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if selectedPlayer == player.id {
+                                        Image(systemName: "checkmark").foregroundStyle(.indigo).fontWeight(.semibold)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Section {
+                        SecureField("PIN (4-6 digits)", text: $pin)
+                            .keyboardType(.numberPad)
+                            .textContentType(.password)
+                    } footer: {
+                        Text("First login sets your PIN.")
+                    }
+                    if let error { Section { Text(error).foregroundStyle(.red) } }
+                    Section {
+                        Button { login() } label: {
+                            if busy { ProgressView().frame(maxWidth: .infinity) }
+                            else { Text("Log in").font(.headline).frame(maxWidth: .infinity) }
+                        }
+                        .disabled(busy || selectedPlayer.isEmpty || pin.count < 4)
+                    }
+                }
+            }
+            .navigationTitle("Login")
+            .task {
+                await web.syncCookies()
+                await board.load()
+                if selectedPlayer.isEmpty { selectedPlayer = board.state?.players.first?.id ?? "" }
+            }
+        }
+    }
+
+    private func login() {
+        busy = true; error = nil
+        Task {
+            do {
+                loggedInName = try await web.login(playerId: selectedPlayer, pin: pin)
+                pin = ""
+                await board.load()
+            } catch {
+                error = (error as? ScoreError)?.message ?? "Couldn't log in. Try again."
+            }
+            busy = false
+        }
+    }
+
+    private func logout() {
+        busy = true; error = nil
+        Task {
+            await web.logout()
+            loggedInName = nil
+            await board.load()
+            busy = false
         }
     }
 }
@@ -527,10 +609,10 @@ struct ScoreSheet: View {
                 try await model.submitScore(game: game, score: score)
                 saved = true
                 onSaved()
-                model.webView?.reload()
+                model.webView.reload()
             } catch {
                 self.error = (error as? ScoreError)?.message
-                    ?? "Couldn't save. Make sure you're logged in on the Play tab, then try again."
+                    ?? "Couldn't save. Make sure you're logged in on the Login tab, then try again."
             }
             saving = false
         }
@@ -548,11 +630,22 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
     @Published var canGoBack = false
     @Published var canGoForward = false
     @Published var pageLabel = "Scoreboard"
-    @Published var prompt: ScorePrompt?
+    var lastPlayedGame: String?
 
-    weak var webView: WKWebView?
-    private var queuedURL: URL?
+    let webView: WKWebView
     private var pendingGame: String?
+
+    override init() {
+        let config = WKWebViewConfiguration()
+        config.preferences.javaScriptCanOpenWindowsAutomatically = true
+        config.websiteDataStore = .default()
+        webView = WKWebView(frame: .zero, configuration: config)
+        super.init()
+        webView.uiDelegate = self
+        webView.navigationDelegate = self
+        webView.allowsBackForwardNavigationGestures = true
+        webView.load(URLRequest(url: scoreboardURL))
+    }
 
     private static let gameURLs: [String: URL] = [
         "krillion": URL(string: "https://krillion.io")!,
@@ -563,20 +656,8 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
     func open(game: String) {
         guard let url = Self.gameURLs[game] else { return }
         pendingGame = game
-        if let webView {
-            webView.load(URLRequest(url: url))
-        } else {
-            queuedURL = url
-        }
-    }
-
-    func goHome() {
-        webView?.load(URLRequest(url: scoreboardURL))
-    }
-
-    func initialURL() -> URL {
-        defer { queuedURL = nil }
-        return queuedURL ?? scoreboardURL
+        lastPlayedGame = game
+        webView.load(URLRequest(url: url))
     }
 
     private func game(for url: URL) -> String? {
@@ -592,19 +673,15 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
     }
 
     private func handle(url: URL?) {
-        canGoBack = webView?.canGoBack ?? false
-        canGoForward = webView?.canGoForward ?? false
+        canGoBack = webView.canGoBack
+        canGoForward = webView.canGoForward
         guard let url else { return }
         if let game = game(for: url) {
             pendingGame = game
             pageLabel = gameName(game)
         } else if isScoreboard(url) {
             pageLabel = "Scoreboard"
-            // Back from a game: offer to log that score right away.
-            if let game = pendingGame {
-                pendingGame = nil
-                prompt = ScorePrompt(game: game)
-            }
+            pendingGame = nil
         } else {
             pageLabel = url.host() ?? "Web"
         }
@@ -635,10 +712,7 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
     /// Saves through the scoreboard page itself so the PIN login session
     /// in the web view is used. Two steps, same as the site: read-batch
     /// issues a signed preview token, submit-batch confirms the score.
-    func submitScore(game: String, score: Double) async throws {
-        guard let webView else {
-            throw ScoreError(message: "Open the Play tab and log in with your PIN first, then save.")
-        }
+    private func ensureScoreboard() async {
         if webView.url.map({ !isScoreboard($0) }) ?? true {
             webView.load(URLRequest(url: scoreboardURL))
             for _ in 0..<50 {
@@ -646,6 +720,49 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
                 if !webView.isLoading, let u = webView.url, isScoreboard(u) { break }
             }
         }
+    }
+
+    func syncCookies() async {
+        let cookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
+        for cookie in cookies { HTTPCookieStorage.shared.setCookie(cookie) }
+    }
+
+    func login(playerId: String, pin: String) async throws -> String {
+        await ensureScoreboard()
+        let js = """
+        const r = await fetch('/api/login', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({playerId: playerId, pin: pin})
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) return JSON.stringify({ok: false, error: j.error || 'Log in failed'});
+        return JSON.stringify({ok: true, name: j.me && j.me.name});
+        """
+        let raw = try await webView.callAsyncJavaScript(
+            js, arguments: ["playerId": playerId, "pin": pin], in: nil, contentWorld: .page)
+        guard let text = raw as? String, let data = text.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { throw ScoreError(message: "Couldn't log in. Try again.") }
+        guard json["ok"] as? Bool == true else {
+            throw ScoreError(message: json["error"] as? String ?? "Couldn't log in.")
+        }
+        await syncCookies()
+        return json["name"] as? String ?? playerId
+    }
+
+    func logout() async {
+        await ensureScoreboard()
+        _ = try? await webView.callAsyncJavaScript(
+            "await fetch('/api/logout', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'}); return true;",
+            arguments: [:], in: nil, contentWorld: .page)
+        if let cookies = HTTPCookieStorage.shared.cookies(for: scoreboardURL) {
+            for cookie in cookies { HTTPCookieStorage.shared.deleteCookie(cookie) }
+        }
+    }
+
+    func submitScore(game: String, score: Double) async throws {
+        await ensureScoreboard()
         let js = """
         const read = await fetch('/api/read-batch', {
           method: 'POST',
@@ -682,7 +799,7 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
         if json["ok"] as? Bool != true {
             let message = json["error"] as? String ?? "Couldn't save."
             throw ScoreError(message: message == "Log in first"
-                ? "Log in with your PIN on the Play tab first, then save."
+                ? "Log in with your PIN on the Login tab first, then save."
                 : message)
         }
     }
@@ -691,18 +808,7 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
 struct WebView: UIViewRepresentable {
     @ObservedObject var model: WebViewModel
 
-    func makeUIView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
-        config.preferences.javaScriptCanOpenWindowsAutomatically = true
-        config.websiteDataStore = .default()
-        let view = WKWebView(frame: .zero, configuration: config)
-        view.uiDelegate = model
-        view.navigationDelegate = model
-        view.allowsBackForwardNavigationGestures = true
-        model.webView = view
-        view.load(URLRequest(url: model.initialURL()))
-        return view
-    }
+    func makeUIView(context: Context) -> WKWebView { model.webView }
 
     func updateUIView(_ view: WKWebView, context: Context) {}
 }
