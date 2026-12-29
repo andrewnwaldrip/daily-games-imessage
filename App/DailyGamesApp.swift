@@ -43,6 +43,17 @@ struct ContentView: View {
         }) { playing in
             GameView(model: web, game: playing.game)
         }
+        .onOpenURL { _ in
+            // dailygames:// fallback scheme
+            tab = 0
+            Task { await board.load() }
+        }
+        .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { _ in
+            // Universal link: shared https scoreboard link tapped in
+            // iMessage etc. opens the app; without the app it stays web.
+            tab = 0
+            Task { await board.load() }
+        }
         .sheet(item: $promptGame) { prompt in
             ScoreSheet(game: prompt.game, model: web) {
                 Task { await board.load() }
@@ -443,7 +454,27 @@ struct GameView: View {
             Divider()
             WebView(model: model)
         }
+        .sheet(item: $model.popup) { popup in
+            VStack(spacing: 0) {
+                HStack {
+                    Text(popup.webView.url?.host() ?? "Sign in")
+                        .font(.subheadline.weight(.semibold)).lineLimit(1)
+                    Spacer()
+                    Button("Done") { model.popup = nil }
+                }
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .background(.bar)
+                Divider()
+                PopupWebView(webView: popup.webView)
+            }
+        }
     }
+}
+
+struct PopupWebView: UIViewRepresentable {
+    let webView: WKWebView
+    func makeUIView(context: Context) -> WKWebView { webView }
+    func updateUIView(_ view: WKWebView, context: Context) {}
 }
 
 struct LoginView: View {
@@ -771,7 +802,23 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
     @Published var canGoBack = false
     @Published var canGoForward = false
     @Published var pageLabel = "Scoreboard"
+    @Published var popup: Popup?
     var lastPlayedGame: String?
+
+    struct Popup: Identifiable {
+        let id = UUID()
+        let webView: WKWebView
+    }
+
+    // Safari-like UA: Google/NYT block sign-in from a stock WKWebView UA
+    // (403 disallowed_useragent), which broke linking accounts to keep
+    // game streaks/history.
+    static var safariUserAgent: String {
+        let v = UIDevice.current.systemVersion.replacingOccurrences(of: ".", with: "_")
+        return "Mozilla/5.0 (iPhone; CPU iPhone OS \(v) like Mac OS X) "
+            + "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+            + "Version/\(UIDevice.current.systemVersion) Mobile/15E148 Safari/604.1"
+    }
 
     let webView: WKWebView
     private var pendingGame: String?
@@ -779,9 +826,13 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
     override init() {
         let config = WKWebViewConfiguration()
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        // Persistent store: cookies/localStorage (game logins, streaks)
+        // survive app restarts. Never use .nonPersistent() here.
         config.websiteDataStore = .default()
         webView = WKWebView(frame: .zero, configuration: config)
         super.init()
+        webView.customUserAgent = Self.safariUserAgent
         webView.uiDelegate = self
         webView.navigationDelegate = self
         webView.allowsBackForwardNavigationGestures = true
@@ -829,25 +880,36 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-        handle(url: webView.url)
+        if webView === self.webView { handle(url: webView.url) }
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        handle(url: webView.url)
+        if webView === self.webView { handle(url: webView.url) }
     }
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        handle(url: webView.url)
+        if webView === self.webView { handle(url: webView.url) }
     }
 
-    // window.open() / target="_blank" links (the Play buttons) have no
-    // new-window UI in a bare WKWebView, so load them in place.
+    // window.open() popups (Google/NYT sign-in) need a real child web
+    // view sharing this configuration's process pool + data store, or
+    // the OAuth flow loses window.opener and never completes / cookies
+    // don't land in the game's store. Present it as a sheet; the page
+    // closes it via window.close() when sign-in finishes.
     func webView(_ webView: WKWebView,
                  createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction,
                  windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
-            webView.load(URLRequest(url: url))
-        }
-        return nil
+        guard navigationAction.targetFrame == nil else { return nil }
+        let child = WKWebView(frame: .zero, configuration: configuration)
+        child.customUserAgent = Self.safariUserAgent
+        child.uiDelegate = self
+        child.navigationDelegate = self
+        child.allowsBackForwardNavigationGestures = true
+        popup = Popup(webView: child)
+        return child
+    }
+
+    func webViewDidClose(_ webView: WKWebView) {
+        if popup?.webView === webView { popup = nil }
     }
 
     /// Saves through the scoreboard page itself so the PIN login session
