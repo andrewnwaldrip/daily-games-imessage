@@ -81,10 +81,31 @@ struct BoardView: View {
 
 struct WebView: UIViewRepresentable {
     let url: URL
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeUIView(context: Context) -> WKWebView {
-        let v = WKWebView()
+        let config = WKWebViewConfiguration()
+        config.preferences.javaScriptCanOpenWindowsAutomatically = true
+        let v = WKWebView(frame: .zero, configuration: config)
+        v.uiDelegate = context.coordinator
+        v.allowsBackForwardNavigationGestures = true
         v.load(URLRequest(url: url))
         return v
     }
     func updateUIView(_ v: WKWebView, context: Context) {}
+
+    final class Coordinator: NSObject, WKUIDelegate {
+        // window.open() / target="_blank" links (the Play buttons) have no
+        // new-window UI in a bare WKWebView, so load them in place.
+        func webView(_ webView: WKWebView,
+                     createWebViewWith configuration: WKWebViewConfiguration,
+                     for navigationAction: WKNavigationAction,
+                     windowFeatures: WKWindowFeatures) -> WKWebView? {
+            if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
+                webView.load(URLRequest(url: url))
+            }
+            return nil
+        }
+    }
 }
