@@ -146,6 +146,7 @@ struct StateResponse: Decodable {
         let id: String; let name: String; let ownerId: String
         let memberCount: Int; let isMember: Bool; let isOwner: Bool
         let code: String?; let inviteUrl: String?; let games: [GroupGame]; let standingsResetAt: String?
+        let archived: Bool?; let removedGames: [GroupGame]?
     }
     let today: String
     let me: Me?
@@ -200,9 +201,10 @@ final class BoardModel: ObservableObject {
 
     var games: [(key: String, info: StateResponse.GameInfo)] {
         guard let state else { return [] }
-        // Group lineup order from the server; built-ins first for main.
-        if let order = state.group?.games.map(\.id), !order.isEmpty {
-            return order.compactMap { key in state.games[key].map { (key, $0) } }
+        // Group lineup order from the server — including an empty lineup
+        // (owner removed every game), which must not fall back to built-ins.
+        if let group = state.group {
+            return group.games.compactMap { g in state.games[g.id].map { (g.id, $0) } }
         }
         return gameOrder.compactMap { key in state.games[key].map { (key, $0) } }
     }
@@ -304,8 +306,11 @@ struct BoardView: View {
     @State private var groupSheet: GroupSheetKind?
     @State private var showResetConfirm = false
     @State private var showRotateConfirm = false
+    @State private var showLeaveConfirm = false
+    @State private var gameToRemove: (key: String, name: String)?
     @State private var resetBusy = false
     @State private var resetNote: String?
+    @State private var groupNote: String?
 
     private func rows(_ state: StateResponse) -> [StateResponse.Overall.Row] {
         switch range {
@@ -339,6 +344,48 @@ struct BoardView: View {
         }
     }
 
+    private var canManageGames: Bool {
+        model.state?.group?.isOwner == true || model.state?.me?.admin == true
+    }
+
+    private func leaveGroup() {
+        let leaving = model.selectedGroupId
+        Task {
+            do {
+                let next = try await web.leaveGroup(groupId: leaving)
+                groupNote = nil
+                model.selectGroup(next)
+            } catch {
+                groupNote = (error as? ScoreError)?.message ?? "Couldn't leave. Log in first."
+            }
+        }
+    }
+
+    private func removeGame(_ game: (key: String, name: String)) {
+        Task {
+            do {
+                try await web.removeGame(groupId: model.selectedGroupId, gameId: game.key)
+                groupNote = "\(game.name) removed — history kept, re-add anytime below."
+                await model.load()
+            } catch {
+                groupNote = (error as? ScoreError)?.message ?? "Couldn't remove that game."
+            }
+        }
+    }
+
+    private func readdGame(_ game: StateResponse.GroupInfo.GroupGame) {
+        Task {
+            do {
+                try await web.addGame(groupId: model.selectedGroupId, name: game.name,
+                                      url: game.url, lowerWins: game.lowerWins, max: game.max)
+                groupNote = "\(game.name) is back — its history counts again."
+                await model.load()
+            } catch {
+                groupNote = (error as? ScoreError)?.message ?? "Couldn't re-add that game."
+            }
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Group {
@@ -360,8 +407,13 @@ struct BoardView: View {
                                     Menu {
                                         Button("Create group") { groupSheet = .create }
                                         Button("Join with code") { groupSheet = .join }
-                                        if state.group?.isOwner == true {
+                                        if canManageGames {
                                             Button("Add game") { groupSheet = .addGame }
+                                        }
+                                        if state.group?.isMember == true {
+                                            Button("Leave group", role: .destructive) {
+                                                showLeaveConfirm = true
+                                            }
                                         }
                                     } label: {
                                         Image(systemName: "plus.circle.fill").font(.title3)
@@ -430,6 +482,18 @@ struct BoardView: View {
                                     Text("Sign in with Apple on the Login tab to create or join a group.")
                                         .font(.footnote).foregroundStyle(.secondary)
                                 }
+                                if let groupNote {
+                                    Text(groupNote).font(.footnote).foregroundStyle(.secondary)
+                                }
+                                if state.group?.isMember == true {
+                                    Button(role: .destructive) { showLeaveConfirm = true } label: {
+                                        Label("Leave \(state.group?.name ?? "group")",
+                                              systemImage: "rectangle.portrait.and.arrow.right")
+                                            .font(.subheadline.weight(.semibold))
+                                            .frame(maxWidth: .infinity)
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
                             }
                             .padding(16)
                             .background(.background.secondary, in: RoundedRectangle(cornerRadius: 16))
@@ -442,25 +506,66 @@ struct BoardView: View {
                             .controlSize(.large)
 
                             VStack(alignment: .leading, spacing: 10) {
-                                Text("Games").font(.headline)
-                                ForEach(model.games, id: \.key) { game in
-                                    Button { play(game.key) } label: {
-                                        HStack(spacing: 12) {
-                                            Image(systemName: gameIcon(game.key))
-                                                .font(.title3).foregroundStyle(.indigo).frame(width: 32)
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(game.info.name).font(.body.weight(.semibold)).foregroundStyle(.primary)
-                                                Text(model.summary(for: game.key))
-                                                    .font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
-                                            }
-                                            Spacer()
-                                            Image(systemName: "chevron.right")
-                                                .font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                                HStack {
+                                    Text("Games").font(.headline)
+                                    Spacer()
+                                    if canManageGames {
+                                        Button { groupSheet = .addGame } label: {
+                                            Label("Add game", systemImage: "plus")
+                                                .font(.footnote.weight(.semibold))
                                         }
-                                        .padding(14).contentShape(Rectangle())
+                                    }
+                                }
+                                if model.games.isEmpty {
+                                    Text("No games in this group right now.\(canManageGames ? " Add one to get playing." : "")")
+                                        .font(.subheadline).foregroundStyle(.secondary)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(14)
+                                        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
+                                }
+                                ForEach(model.games, id: \.key) { game in
+                                    HStack(spacing: 8) {
+                                        Button { play(game.key) } label: {
+                                            HStack(spacing: 12) {
+                                                Image(systemName: gameIcon(game.key))
+                                                    .font(.title3).foregroundStyle(.indigo).frame(width: 32)
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    Text(game.info.name).font(.body.weight(.semibold)).foregroundStyle(.primary)
+                                                    Text(model.summary(for: game.key))
+                                                        .font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                                                }
+                                                Spacer()
+                                                Image(systemName: "chevron.right")
+                                                    .font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                                            }
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        if canManageGames {
+                                            Button(role: .destructive) {
+                                                gameToRemove = (game.key, game.info.name)
+                                            } label: {
+                                                Image(systemName: "trash").font(.subheadline)
+                                            }
+                                            .accessibilityLabel("Remove \(game.info.name)")
+                                        }
+                                    }
+                                    .padding(14)
+                                    .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
+                                }
+                                if canManageGames, let removed = state.group?.removedGames, !removed.isEmpty {
+                                    Text("Removed games — history kept, re-add to count again.")
+                                        .font(.footnote).foregroundStyle(.secondary)
+                                    ForEach(removed, id: \.id) { game in
+                                        HStack(spacing: 12) {
+                                            Text(game.name).foregroundStyle(.secondary)
+                                            Spacer()
+                                            Button("Re-add") { readdGame(game) }
+                                                .font(.footnote.weight(.semibold))
+                                        }
+                                        .padding(.horizontal, 14).padding(.vertical, 10)
                                         .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
                                     }
-                                    .buttonStyle(.plain)
                                 }
                                 Text("Tap a game to play. Log in once on the Login tab with Apple.")
                                     .font(.footnote).foregroundStyle(.secondary)
@@ -558,6 +663,31 @@ struct BoardView: View {
             }
             .task { await model.load() }
             .refreshable { await model.load() }
+            .confirmationDialog("Leave \(model.state?.group?.name ?? "this group")?",
+                                isPresented: $showLeaveConfirm, titleVisibility: .visible) {
+                Button("Leave group", role: .destructive) { leaveGroup() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                if (model.state?.group?.memberCount ?? 0) <= 1 {
+                    Text("You're the last member. The group will be archived — scores are kept and the invite link can bring it back.")
+                } else if model.state?.group?.isOwner == true {
+                    Text("Ownership passes to another member. You can rejoin with the invite link.")
+                } else {
+                    Text("You can rejoin with the invite link.")
+                }
+            }
+            .confirmationDialog("Remove \(gameToRemove?.name ?? "game")?",
+                                isPresented: Binding(get: { gameToRemove != nil },
+                                                     set: { if !$0 { gameToRemove = nil } }),
+                                titleVisibility: .visible) {
+                Button("Remove game", role: .destructive) {
+                    if let game = gameToRemove { removeGame(game) }
+                    gameToRemove = nil
+                }
+                Button("Cancel", role: .cancel) { gameToRemove = nil }
+            } message: {
+                Text("It stops counting in standings until re-added. Past scores stay in history.")
+            }
             .confirmationDialog("Reset all-time standings?",
                                 isPresented: $showResetConfirm, titleVisibility: .visible) {
                 Button("Reset standings", role: .destructive) { resetStandings() }
@@ -594,6 +724,12 @@ struct LogScoresSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                if board.games.isEmpty {
+                    Section {
+                        Text("This group has no games right now, so there's nothing to log.")
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 ForEach(board.games, id: \.key) { game in
                     Section(game.info.name + (game.info.max.map { " (out of \(Int($0)))" } ?? "")) {
                         if game.key == "wordle" {
@@ -1613,6 +1749,15 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
                                       "url": url, "lowerWins": lowerWins]
         if let max { payload["max"] = max }
         _ = try await apiPost("/api/groups/games", payload)
+    }
+    /// Leave a group; returns the group to show next.
+    func leaveGroup(groupId: String) async throws -> String {
+        let json = try await apiPost("/api/groups/leave", ["groupId": groupId])
+        return json["nextGroupId"] as? String ?? "main"
+    }
+    func removeGame(groupId: String, gameId: String) async throws {
+        _ = try await apiPost("/api/groups/games/remove",
+                              ["groupId": groupId, "gameId": gameId])
     }
     func updateProfile(name: String) async throws -> String {
         let json = try await apiPost("/api/profile", ["name": name])
