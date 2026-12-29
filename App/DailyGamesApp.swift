@@ -752,7 +752,11 @@ struct LoginView: View {
     @State private var pendingAppleToken: String?
     @State private var photoItem: PhotosPickerItem?
     @State private var newName = ""
-    @State private var newPin = 
+    @State private var newPin = ""
+    @State private var editName = ""
+    @State private var currentPin = ""
+    @State private var changedPin = ""
+    @State private var profileNote: String?
 
     private var meName: String? { loggedInName ?? board.state?.me?.name }
 
@@ -772,6 +776,22 @@ struct LoginView: View {
                         }
                         if board.state?.me?.avatar != nil {
                             Button("Remove profile picture", role: .destructive) { setAvatar(nil) }.disabled(busy)
+                        }
+                    }
+                    Section("Edit profile") {
+                        TextField("Display name", text: $editName)
+                            .textInputAutocapitalization(.words)
+                        Button("Save name") { saveName() }
+                            .disabled(busy || editName.trimmingCharacters(in: .whitespaces).count < 2
+                                      || editName == name)
+                        SecureField("Current PIN", text: $currentPin)
+                            .keyboardType(.numberPad)
+                        SecureField("New PIN (4-6 digits)", text: $changedPin)
+                            .keyboardType(.numberPad)
+                        Button("Change PIN") { changePin() }
+                            .disabled(busy || changedPin.count < 4)
+                        if let profileNote {
+                            Text(profileNote).foregroundStyle(.green)
                         }
                     }
                     if board.state?.me?.appleLinked != true {
@@ -851,6 +871,10 @@ struct LoginView: View {
                 await web.syncCookies()
                 await board.load()
                 if selectedPlayer.isEmpty { selectedPlayer = board.state?.players.first?.id ?? "" }
+                if editName.isEmpty { editName = board.state?.me?.name ?? "" }
+            }
+            .onChange(of: board.state?.me?.name) { _, newValue in
+                if let newValue { editName = newValue }
             }
             .onChange(of: photoItem) { _, item in
                 guard let item else { return }
