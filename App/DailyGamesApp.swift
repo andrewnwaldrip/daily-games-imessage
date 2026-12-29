@@ -78,7 +78,7 @@ struct StateResponse: Decodable {
         let custom: Bool?
     }
     struct Player: Decodable { let id: String; let name: String; let hasPin: Bool?; let avatar: String? }
-    struct Me: Decodable { let id: String; let name: String; let avatar: String?; let appleLinked: Bool? }
+    struct Me: Decodable { let id: String; let name: String; let admin: Bool?; let avatar: String?; let appleLinked: Bool? }
     struct Score: Decodable {
         let id: String
         let playerId: String
@@ -108,7 +108,7 @@ struct StateResponse: Decodable {
             let max: Double?; let lowerWins: Bool; let custom: Bool? }
         let id: String; let name: String; let ownerId: String
         let memberCount: Int; let isMember: Bool; let isOwner: Bool
-        let code: String?; let games: [GroupGame]
+        let code: String?; let games: [GroupGame]; let standingsResetAt: String?
     }
     let today: String
     let me: Me?
@@ -251,12 +251,30 @@ struct BoardView: View {
     @State private var range = "all"
     @State private var showLog = false
     @State private var groupSheet: GroupSheetKind?
+    @State private var showResetConfirm = false
+    @State private var resetBusy = false
+    @State private var resetNote: String?
 
     private func rows(_ state: StateResponse) -> [StateResponse.Overall.Row] {
         switch range {
         case "d7": return state.overall.d7
         case "d30": return state.overall.d30
         default: return state.overall.all
+        }
+    }
+
+    private func resetStandings() {
+        resetBusy = true; resetNote = nil
+        Task {
+            do {
+                try await web.resetStandings(groupId: model.selectedGroupId)
+                range = "all"
+                await model.load()
+                resetNote = "Standings reset — everyone's back to 0."
+            } catch {
+                resetNote = (error as? ScoreError)?.message ?? "Couldn't reset. Log in as admin first."
+            }
+            resetBusy = false
         }
     }
 
@@ -398,6 +416,23 @@ struct BoardView: View {
                                     }
                                     if i < rows(state).count - 1 { Divider() }
                                 }
+                                if let resetAt = state.group?.standingsResetAt {
+                                    Text("Standings reset \(String(resetAt.prefix(10))) — only scores logged after that count.")
+                                        .font(.footnote).foregroundStyle(.secondary)
+                                }
+                                if state.me?.admin == true || state.group?.isOwner == true {
+                                    Divider()
+                                    Button(role: .destructive) { showResetConfirm = true } label: {
+                                        if resetBusy { ProgressView() }
+                                        else { Label("Reset all-time standings", systemImage: "arrow.counterclockwise") }
+                                    }
+                                    .disabled(resetBusy)
+                                    Text("Admin: points, wins and averages restart from zero for this group. History, today's board and personal bests stay.")
+                                        .font(.footnote).foregroundStyle(.secondary)
+                                    if let resetNote {
+                                        Text(resetNote).font(.footnote).foregroundStyle(.green)
+                                    }
+                                }
                             }
                             .padding(16)
                             .background(.background.secondary, in: RoundedRectangle(cornerRadius: 16))
@@ -425,6 +460,13 @@ struct BoardView: View {
             }
             .task { await model.load() }
             .refreshable { await model.load() }
+            .confirmationDialog("Reset all-time standings?",
+                                isPresented: $showResetConfirm, titleVisibility: .visible) {
+                Button("Reset standings", role: .destructive) { resetStandings() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Everyone in this group goes back to 0 points. History and personal bests are kept. Scores logged after the reset count right away.")
+            }
             .sheet(isPresented: $showLog) {
                 LogScoresSheet(board: model, web: web) { Task { await model.load() } }
                     .presentationDetents([.large])
@@ -951,6 +993,34 @@ struct LoginView: View {
         }
     }
 
+    private func saveName() {
+        busy = true; error = nil; profileNote = nil
+        Task {
+            do {
+                loggedInName = try await web.updateProfile(name: editName)
+                await board.load()
+                profileNote = "Name saved"
+            } catch {
+                self.error = (error as? ScoreError)?.message ?? "Couldn't save name."
+            }
+            busy = false
+        }
+    }
+
+    private func changePin() {
+        busy = true; error = nil; profileNote = nil
+        Task {
+            do {
+                _ = try await web.updateProfile(currentPin: currentPin, newPin: changedPin)
+                currentPin = ""; changedPin = ""
+                profileNote = "PIN changed"
+            } catch {
+                self.error = (error as? ScoreError)?.message ?? "Couldn't change PIN."
+            }
+            busy = false
+        }
+    }
+
     private func login() {
         busy = true; error = nil
         Task {
@@ -1401,12 +1471,24 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
         await syncCookies()
         return (json["me"] as? [String: Any])?["name"] as? String ?? name
     }
+    func updateProfile(name: String? = nil, currentPin: String? = nil,
+                       newPin: String? = nil) async throws -> String {
+        var payload: [String: Any] = [:]
+        if let name { payload["name"] = name }
+        if let currentPin { payload["currentPin"] = currentPin }
+        if let newPin { payload["newPin"] = newPin }
+        let json = try await apiPost("/api/profile", payload)
+        return (json["me"] as? [String: Any])?["name"] as? String ?? name ?? ""
+    }
     func loginName(name: String, pin: String) async throws -> String {
         let json = try await apiPost("/api/login-name", ["name": name, "pin": pin])
         await syncCookies()
         return (json["me"] as? [String: Any])?["name"] as? String ?? name
     }
 
+    func resetStandings(groupId: String) async throws {
+        _ = try await apiPost("/api/groups/reset-standings", ["groupId": groupId])
+    }
     func submitScore(game: String, score: Double, groupId: String = "main") async throws {
         _ = try await apiPost("/api/manual-score",
                               ["groupId": groupId, "game": game, "score": score])
