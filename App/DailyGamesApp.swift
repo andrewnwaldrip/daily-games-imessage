@@ -309,6 +309,7 @@ struct BoardView: View {
     @State private var showRotateConfirm = false
     @State private var showLeaveConfirm = false
     @State private var gameToRemove: (key: String, name: String)?
+    @State private var openGameKey: String?
     @State private var resetBusy = false
     @State private var resetNote: String?
     @State private var groupNote: String?
@@ -525,7 +526,10 @@ struct BoardView: View {
                                         .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
                                 }
                                 ForEach(model.games, id: \.key) { game in
-                                    HStack(spacing: 8) {
+                                    SwipeRemoveRow(enabled: canManageGames,
+                                                   isOpen: Binding(get: { openGameKey == game.key },
+                                                                   set: { openGameKey = $0 ? game.key : nil }),
+                                                   onRemove: { gameToRemove = (game.key, game.info.name) }) {
                                         Button { play(game.key) } label: {
                                             HStack(spacing: 12) {
                                                 Image(systemName: gameIcon(game.key))
@@ -542,17 +546,9 @@ struct BoardView: View {
                                             .contentShape(Rectangle())
                                         }
                                         .buttonStyle(.plain)
-                                        if canManageGames {
-                                            Button(role: .destructive) {
-                                                gameToRemove = (game.key, game.info.name)
-                                            } label: {
-                                                Image(systemName: "trash").font(.subheadline)
-                                            }
-                                            .accessibilityLabel("Remove \(game.info.name)")
-                                        }
+                                        .padding(14)
+                                        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
                                     }
-                                    .padding(14)
-                                    .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
                                 }
                                 if canManageGames, let removed = state.group?.removedGames, !removed.isEmpty {
                                     Text("Removed games — history kept, re-add to count again.")
@@ -568,7 +564,7 @@ struct BoardView: View {
                                         .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
                                     }
                                 }
-                                Text("Tap a game to play. Log in once on the Login tab with Apple.")
+                                Text(canManageGames ? "Tap a game to play. Swipe left to remove." : "Tap a game to play. Log in once on the Login tab with Apple.")
                                     .font(.footnote).foregroundStyle(.secondary)
                             }
 
@@ -705,6 +701,77 @@ struct BoardView: View {
                     .presentationDetents([.medium])
             }
         }
+    }
+}
+
+// Native-feel swipe-left-to-remove for game rows (Board isn't a List, so
+// swipeActions isn't available). Reveals a red Remove button; tap still plays,
+// tap while open just closes, vertical scrolling is left alone.
+struct SwipeRemoveRow<Content: View>: View {
+    let enabled: Bool
+    @Binding var isOpen: Bool
+    let onRemove: () -> Void
+    @ViewBuilder let content: () -> Content
+    @State private var dragX: CGFloat = 0
+    @State private var dragging = false
+    private let reveal: CGFloat = 88
+
+    private var offset: CGFloat {
+        min(0, max(-reveal, (isOpen ? -reveal : 0) + dragX))
+    }
+
+    var body: some View {
+        ZStack(alignment: .trailing) {
+            if enabled {
+                Button(role: .destructive) {
+                    isOpen = false
+                    onRemove()
+                } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: "trash")
+                        Text("Remove").font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .frame(width: reveal)
+                    .frame(maxHeight: .infinity)
+                    .background(.red, in: RoundedRectangle(cornerRadius: 14))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Remove game")
+                .opacity(offset < -4 ? 1 : 0)
+            }
+            content()
+                .offset(x: enabled ? offset : 0)
+                .overlay {
+                    if enabled && (isOpen || dragging) {
+                        Color.clear.contentShape(Rectangle())
+                            .onTapGesture { withAnimation(.spring(duration: 0.3)) { isOpen = false } }
+                    }
+                }
+        }
+        .clipped()
+        .simultaneousGesture(swipe)
+        .accessibilityAction(named: "Remove game") { if enabled { onRemove() } }
+    }
+
+    private var swipe: some Gesture {
+        DragGesture(minimumDistance: 14)
+            .onChanged { value in
+                guard enabled else { return }
+                // Only claim clearly-horizontal drags; vertical = scroll.
+                guard dragging || abs(value.translation.width) > abs(value.translation.height) * 1.5 else { return }
+                dragging = true
+                dragX = value.translation.width
+            }
+            .onEnded { value in
+                guard dragging else { return }
+                dragging = false
+                let projected = offset + (value.predictedEndTranslation.width - value.translation.width) * 0.3
+                withAnimation(.spring(duration: 0.3)) {
+                    isOpen = projected < -reveal / 2
+                    dragX = 0
+                }
+            }
     }
 }
 
