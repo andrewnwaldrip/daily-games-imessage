@@ -46,16 +46,15 @@ struct ContentView: View {
         }) { playing in
             GameView(model: web, game: playing.game)
         }
-        .onOpenURL { _ in
-            // dailygames:// fallback scheme
-            tab = 0
-            Task { await board.load() }
+        .onOpenURL { url in
+            // dailygames:// fallback scheme (dailygames://join/CODE)
+            handle(url: url)
         }
-        .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { _ in
-            // Universal link: shared https scoreboard link tapped in
-            // iMessage etc. opens the app; without the app it stays web.
-            tab = 0
-            Task { await board.load() }
+        .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
+            // Universal link: shared https link tapped in iMessage etc.
+            // opens the app; /join/CODE carries a group invite.
+            if let url = activity.webpageURL { handle(url: url) }
+            else { tab = 0; Task { await board.load() } }
         }
         .sheet(item: $promptGame) { prompt in
             ScoreSheet(game: prompt.game, name: board.state?.games[prompt.game]?.name ?? gameName(prompt.game),
@@ -64,6 +63,44 @@ struct ContentView: View {
             }
             .presentationDetents([.medium])
         }
+    }
+
+    private func handle(url: URL) {
+        guard let code = Self.inviteCode(from: url) else {
+            tab = 0
+            Task { await board.load() }
+            return
+        }
+        board.setPendingInvite(code)
+        Task {
+            await web.syncCookies()
+            await board.load()
+            if board.state?.me != nil {
+                do {
+                    let id = try await web.joinGroup(code: code)
+                    board.clearPendingInvite()
+                    board.selectGroup(id)
+                    tab = 0
+                    return
+                } catch { /* fall through to login; invite stays pending */ }
+            }
+            tab = 1 // Login: invite auto-joins after Apple sign-in
+        }
+    }
+
+    static func inviteCode(from url: URL) -> String? {
+        let parts = url.pathComponents.filter { $0 != "/" }
+        if let i = parts.firstIndex(of: "join"), i + 1 < parts.count {
+            return parts[i + 1].uppercased()
+        }
+        if url.host()?.lowercased() == "join", let first = parts.first {
+            return first.uppercased()
+        }
+        if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let v = comps.queryItems?.first(where: { $0.name == "join" })?.value, !v.isEmpty {
+            return v.uppercased()
+        }
+        return nil
     }
 }
 
@@ -77,7 +114,7 @@ struct StateResponse: Decodable {
         let lowerWins: Bool
         let custom: Bool?
     }
-    struct Player: Decodable { let id: String; let name: String; let hasPin: Bool?; let avatar: String? }
+    struct Player: Decodable { let id: String; let name: String; let appleLinked: Bool?; let avatar: String? }
     struct Me: Decodable { let id: String; let name: String; let admin: Bool?; let avatar: String?; let appleLinked: Bool? }
     struct Score: Decodable {
         let id: String
@@ -108,7 +145,7 @@ struct StateResponse: Decodable {
             let max: Double?; let lowerWins: Bool; let custom: Bool? }
         let id: String; let name: String; let ownerId: String
         let memberCount: Int; let isMember: Bool; let isOwner: Bool
-        let code: String?; let games: [GroupGame]; let standingsResetAt: String?
+        let code: String?; let inviteUrl: String?; let games: [GroupGame]; let standingsResetAt: String?
     }
     let today: String
     let me: Me?
@@ -126,6 +163,20 @@ final class BoardModel: ObservableObject {
     @Published var loadFailed = false
     @Published var selectedGroupId: String =
         UserDefaults.standard.string(forKey: "dg-group") ?? "main"
+    /// Invite code from a tapped /join/CODE link, held through Apple
+    /// sign-in + name setup, then auto-joined. Persisted so killing the
+    /// app mid-signup doesn't lose the invite.
+    @Published var pendingInviteCode: String? =
+        UserDefaults.standard.string(forKey: "dg-pending-invite")
+
+    func setPendingInvite(_ code: String) {
+        pendingInviteCode = code
+        UserDefaults.standard.set(code, forKey: "dg-pending-invite")
+    }
+    func clearPendingInvite() {
+        pendingInviteCode = nil
+        UserDefaults.standard.removeObject(forKey: "dg-pending-invite")
+    }
 
     func selectGroup(_ id: String) {
         selectedGroupId = id
@@ -252,6 +303,7 @@ struct BoardView: View {
     @State private var showLog = false
     @State private var groupSheet: GroupSheetKind?
     @State private var showResetConfirm = false
+    @State private var showRotateConfirm = false
     @State private var resetBusy = false
     @State private var resetNote: String?
 
@@ -261,6 +313,15 @@ struct BoardView: View {
         case "d30": return state.overall.d30
         default: return state.overall.all
         }
+    }
+
+    private func inviteText(_ state: StateResponse) -> String {
+        let name = state.group?.name ?? "Daily Games"
+        let url = state.group?.inviteUrl
+            ?? state.group?.code.map { "https://daily-games-scoreboard.vercel.app/join/\($0)" }
+            ?? scoreboardURL.absoluteString
+        let code = state.group?.code.map { " (code \($0))" } ?? ""
+        return "Join my Daily Games group \"\(name)\": \(url)\(code)"
     }
 
     private func resetStandings() {
@@ -325,11 +386,48 @@ struct BoardView: View {
                                     }
                                 }
                                 if let code = state.group?.code {
-                                    Text("Invite code: \(code)").font(.footnote)
-                                        .foregroundStyle(.secondary)
+                                    HStack(spacing: 12) {
+                                        Text("Invite code: \(code)").font(.footnote)
+                                            .foregroundStyle(.secondary)
+                                        ShareLink(item: inviteText(state)) {
+                                            Label("Share invite", systemImage: "square.and.arrow.up")
+                                                .font(.footnote.weight(.semibold))
+                                        }
+                                        if state.group?.isOwner == true || state.me?.admin == true {
+                                            Button("New link") { showRotateConfirm = true }
+                                                .font(.footnote)
+                                                .confirmationDialog("Replace invite link?",
+                                                                    isPresented: $showRotateConfirm,
+                                                                    titleVisibility: .visible) {
+                                                    Button("Replace link", role: .destructive) {
+                                                        Task {
+                                                            try? await web.createInviteCode(groupId: model.selectedGroupId, rotate: true)
+                                                            await model.load()
+                                                        }
+                                                    }
+                                                    Button("Cancel", role: .cancel) {}
+                                                } message: {
+                                                    Text("The old invite link and code stop working.")
+                                                }
+                                        }
+                                    }
+                                } else if state.group?.isOwner == true || state.me?.admin == true {
+                                    Button {
+                                        Task {
+                                            try? await web.createInviteCode(groupId: model.selectedGroupId)
+                                            await model.load()
+                                        }
+                                    } label: {
+                                        Label("Create invite link", systemImage: "link")
+                                            .font(.footnote.weight(.semibold))
+                                    }
+                                }
+                                if let pending = model.pendingInviteCode, state.me == nil {
+                                    Text("Invite \(pending) saved — Sign in with Apple on the Login tab and you'll join automatically.")
+                                        .font(.footnote).foregroundStyle(.secondary)
                                 }
                                 if state.me == nil {
-                                    Text("Log in on the Login tab to create or join a group.")
+                                    Text("Sign in with Apple on the Login tab to create or join a group.")
                                         .font(.footnote).foregroundStyle(.secondary)
                                 }
                             }
@@ -364,7 +462,7 @@ struct BoardView: View {
                                     }
                                     .buttonStyle(.plain)
                                 }
-                                Text("Tap a game to play. Log in once on the Login tab with your PIN.")
+                                Text("Tap a game to play. Log in once on the Login tab with Apple.")
                                     .font(.footnote).foregroundStyle(.secondary)
                             }
 
@@ -592,7 +690,7 @@ struct GroupSheet: View {
                 switch kind {
                 case .create:
                     Section { TextField("Group name", text: $name) }
-                    footerText("Starts with Krillion, Ump's Count, and Wordle. Add your own games after. Share the invite code with friends.")
+                    footerText("Starts with Krillion, Ump's Count, and Wordle. Add your own games after. Share the invite link with friends.")
                 case .join:
                     Section { TextField("Invite code", text: $code)
                         .textInputAutocapitalization(.characters).autocorrectionDisabled() }
@@ -786,21 +884,28 @@ struct PopupWebView: UIViewRepresentable {
 struct LoginView: View {
     @ObservedObject var board: BoardModel
     @ObservedObject var web: WebViewModel
-    @State private var selectedPlayer = ""
-    @State private var pin = ""
     @State private var busy = false
     @State private var error: String?
+    @State private var note: String?
     @State private var loggedInName: String?
+    /// Apple verified, but no account yet: pick a display name (new) or
+    /// claim a legacy profile. Held only in memory; identity tokens are
+    /// short-lived, so re-tapping Apple restarts cleanly if it expires.
     @State private var pendingAppleToken: String?
     @State private var photoItem: PhotosPickerItem?
-    @State private var newName = ""
-    @State private var newPin = ""
+    @State private var displayName = ""
     @State private var editName = ""
-    @State private var currentPin = ""
-    @State private var changedPin = ""
     @State private var profileNote: String?
+    @State private var showClaim = false
+    @State private var selectedPlayer = ""
+    @State private var legacyPin = ""
+    @State private var claimCode = ""
+    @State private var issuedClaimCodes: [String: String] = [:]
 
     private var meName: String? { loggedInName ?? board.state?.me?.name }
+    private var unlinkedPlayers: [StateResponse.Player] {
+        (board.state?.players ?? []).filter { $0.appleLinked != true }
+    }
 
     var body: some View {
         NavigationStack {
@@ -826,12 +931,6 @@ struct LoginView: View {
                         Button("Save name") { saveName() }
                             .disabled(busy || editName.trimmingCharacters(in: .whitespaces).count < 2
                                       || editName == name)
-                        SecureField("Current PIN", text: $currentPin)
-                            .keyboardType(.numberPad)
-                        SecureField("New PIN (4-6 digits)", text: $changedPin)
-                            .keyboardType(.numberPad)
-                        Button("Change PIN") { changePin() }
-                            .disabled(busy || changedPin.count < 4)
                         if let profileNote {
                             Text(profileNote).foregroundStyle(.green)
                         }
@@ -839,80 +938,116 @@ struct LoginView: View {
                     if board.state?.me?.appleLinked != true {
                         Section {
                             appleButton(label: .continue)
-                        } footer: { Text("Link Apple to log in with one tap next time.") }
+                        } footer: { Text("Link Apple to this profile — your scores, groups and history carry over. No more PIN.") }
                     } else {
                         Section { Label("Sign in with Apple linked", systemImage: "apple.logo") }
+                    }
+                    if board.state?.me?.admin == true && !unlinkedPlayers.isEmpty {
+                        Section {
+                            ForEach(unlinkedPlayers, id: \.id) { player in
+                                HStack {
+                                    Text(player.name)
+                                    Spacer()
+                                    if let code = issuedClaimCodes[player.id] {
+                                        Text(code).font(.body.monospaced().weight(.semibold))
+                                            .textSelection(.enabled)
+                                    } else {
+                                        Button("Claim code") { issueClaimCode(player.id) }
+                                            .disabled(busy)
+                                    }
+                                }
+                            }
+                        } header: {
+                            Text("Admin: legacy claim codes")
+                        } footer: {
+                            Text("For profiles not on Apple yet in this group. Each code works once and expires in 7 days — text it to them.")
+                        }
                     }
                     Section {
                         Button("Log out", role: .destructive) { logout() }.disabled(busy)
                     }
-                } else {
+                } else if pendingAppleToken == nil {
+                    if let pending = board.pendingInviteCode {
+                        Section {
+                            Label("You're invited to a group", systemImage: "envelope.open.fill")
+                            Text("Sign in with Apple and you'll join automatically. Backup code: \(pending)")
+                                .font(.footnote).foregroundStyle(.secondary)
+                            Button("Clear invite", role: .destructive) { board.clearPendingInvite() }
+                        }
+                    }
                     Section {
                         appleButton(label: .signIn)
                     } footer: {
-                        Text(pendingAppleToken == nil
-                             ? "First time, pick your player and PIN below to link Apple."
-                             : "Apple verified. Pick your player, enter PIN, tap Link Apple.")
+                        Text("Daily Games is Apple-only now — no PIN. New here? You'll pick a display name next. Already have a profile? You'll claim it so your scores carry over.")
                     }
-                    Section("Who are you?") {
-                        ForEach(board.state?.players ?? [], id: \.id) { player in
-                            Button {
-                                selectedPlayer = player.id
-                            } label: {
-                                HStack(spacing: 12) {
-                                    AvatarView(name: player.name, avatar: player.avatar)
-                                    Text(player.name).foregroundStyle(.primary)
-                                    if player.hasPin == true {
-                                        Image(systemName: "lock.fill").font(.caption).foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    if selectedPlayer == player.id {
-                                        Image(systemName: "checkmark").foregroundStyle(.indigo).fontWeight(.semibold)
+                } else {
+                    Section {
+                        TextField("Display name", text: $displayName)
+                            .textInputAutocapitalization(.words)
+                        Button { appleSignup() } label: {
+                            if busy { ProgressView().frame(maxWidth: .infinity) }
+                            else { Text("Create account").font(.headline).frame(maxWidth: .infinity) }
+                        }
+                        .disabled(busy || displayName.trimmingCharacters(in: .whitespaces).count < 2)
+                    } header: {
+                        Text("New here? Pick a display name")
+                    } footer: {
+                        Text(board.pendingInviteCode == nil
+                             ? "Then create a group or join one with an invite link/code."
+                             : "You'll join the invited group automatically.")
+                    }
+                    Section {
+                        if !showClaim {
+                            Button("I already have a profile") { showClaim = true }
+                        } else {
+                            ForEach(unlinkedPlayers, id: \.id) { player in
+                                Button {
+                                    selectedPlayer = player.id
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        AvatarView(name: player.name, avatar: player.avatar)
+                                        Text(player.name).foregroundStyle(.primary)
+                                        Spacer()
+                                        if selectedPlayer == player.id {
+                                            Image(systemName: "checkmark").foregroundStyle(.indigo).fontWeight(.semibold)
+                                        }
                                     }
                                 }
                             }
+                            SecureField("Old PIN (if you set one)", text: $legacyPin)
+                                .keyboardType(.numberPad)
+                                .textContentType(.password)
+                            Button { appleClaimWithPin() } label: {
+                                Text("Claim with old PIN").font(.headline).frame(maxWidth: .infinity)
+                            }
+                            .disabled(busy || selectedPlayer.isEmpty || legacyPin.count < 4)
+                            TextField("Claim code from admin", text: $claimCode)
+                                .textInputAutocapitalization(.characters)
+                                .autocorrectionDisabled()
+                            Button { appleClaimWithCode() } label: {
+                                Text("Claim with code").font(.headline).frame(maxWidth: .infinity)
+                            }
+                            .disabled(busy || claimCode.trimmingCharacters(in: .whitespaces).count < 8)
                         }
-                    }
-                    Section {
-                        SecureField("PIN (4-6 digits)", text: $pin)
-                            .keyboardType(.numberPad)
-                            .textContentType(.password)
+                    } header: {
+                        Text("Already have a profile?")
                     } footer: {
-                        Text("First login sets your PIN.")
+                        Text("Claiming links Apple to your existing profile — scores, groups and history stay. Needs your old PIN or a one-time claim code from the admin; a name alone can't take over a profile.")
                     }
-                    if let error { Section { Text(error).foregroundStyle(.red) } }
                     Section {
-                        Button { pendingAppleToken == nil ? login() : linkApple() } label: {
-                            if busy { ProgressView().frame(maxWidth: .infinity) }
-                            else { Text(pendingAppleToken == nil ? "Log in" : "Link Apple").font(.headline).frame(maxWidth: .infinity) }
+                        Button("Start over", role: .destructive) {
+                            pendingAppleToken = nil; showClaim = false; error = nil
                         }
-                        .disabled(busy || selectedPlayer.isEmpty || pin.count < 4)
                     }
                 }
-                if let error, meName != nil { Section { Text(error).foregroundStyle(.red) } }
-                if meName == nil {
-                    Section("New here?") {
-                        TextField("Your name", text: $newName)
-                            .textInputAutocapitalization(.words)
-                        SecureField("PIN (4-6 digits)", text: $newPin)
-                            .keyboardType(.numberPad)
-                        Button { signup() } label: {
-                            Text("Create account").font(.headline).frame(maxWidth: .infinity)
-                        }
-                        .disabled(busy || newName.isEmpty || newPin.count < 4)
-                        Button { loginByName() } label: {
-                            Text("Log in with name + PIN").frame(maxWidth: .infinity)
-                        }
-                        .disabled(busy || newName.isEmpty || newPin.count < 4)
-                    }
-                }
+                if let note { Section { Text(note).foregroundStyle(.green) } }
+                if let error { Section { Text(error).foregroundStyle(.red) } }
                 Section("Tip jar") { TipJarView() }
             }
             .navigationTitle("Login")
             .task {
                 await web.syncCookies()
                 await board.load()
-                if selectedPlayer.isEmpty { selectedPlayer = board.state?.players.first?.id ?? "" }
                 if editName.isEmpty { editName = board.state?.me?.name ?? "" }
             }
             .onChange(of: board.state?.me?.name) { _, newValue in
@@ -952,14 +1087,32 @@ struct LoginView: View {
         .disabled(busy)
     }
 
+    private func finish(_ result: WebViewModel.AuthResult) async {
+        loggedInName = result.name
+        pendingAppleToken = nil
+        showClaim = false
+        legacyPin = ""; claimCode = ""
+        if let joined = result.joinedGroupId {
+            board.clearPendingInvite()
+            board.selectGroup(joined)
+            note = "You're in — joined the group."
+        } else if let inviteError = result.inviteError {
+            board.clearPendingInvite()
+            note = inviteError
+            await board.load()
+        } else {
+            await board.load()
+        }
+    }
+
     private func appleLogin(token: String) {
-        busy = true; error = nil
+        busy = true; error = nil; note = nil
         Task {
             do {
-                loggedInName = try await web.appleLogin(token: token)
-                pendingAppleToken = nil
-                await board.load()
-            } catch let e as ScoreError where e.message.contains("link Apple") {
+                let result = try await web.appleLogin(token: token,
+                                                      inviteCode: board.pendingInviteCode)
+                await finish(result)
+            } catch let e as ScoreError where e.needsSetup {
                 pendingAppleToken = token
                 error = nil
             } catch {
@@ -969,16 +1122,59 @@ struct LoginView: View {
         }
     }
 
-    private func linkApple() {
+    private func appleSignup() {
         guard let token = pendingAppleToken else { return }
         busy = true; error = nil
         Task {
             do {
-                loggedInName = try await web.appleLogin(token: token, playerId: selectedPlayer, pin: pin)
-                pendingAppleToken = nil; pin = ""
-                await board.load()
+                let result = try await web.appleSignup(token: token, name: displayName,
+                                                       inviteCode: board.pendingInviteCode)
+                await finish(result)
             } catch {
-                self.error = (error as? ScoreError)?.message ?? "Couldn't link Apple."
+                self.error = (error as? ScoreError)?.message ?? "Couldn't create the account."
+            }
+            busy = false
+        }
+    }
+
+    private func appleClaimWithPin() {
+        guard let token = pendingAppleToken else { return }
+        busy = true; error = nil
+        Task {
+            do {
+                let result = try await web.appleClaim(token: token, playerId: selectedPlayer,
+                                                      pin: legacyPin,
+                                                      inviteCode: board.pendingInviteCode)
+                await finish(result)
+            } catch {
+                self.error = (error as? ScoreError)?.message ?? "Couldn't claim that profile."
+            }
+            busy = false
+        }
+    }
+
+    private func appleClaimWithCode() {
+        guard let token = pendingAppleToken else { return }
+        busy = true; error = nil
+        Task {
+            do {
+                let result = try await web.appleClaim(token: token, claimCode: claimCode,
+                                                      inviteCode: board.pendingInviteCode)
+                await finish(result)
+            } catch {
+                self.error = (error as? ScoreError)?.message ?? "Couldn't claim that profile."
+            }
+            busy = false
+        }
+    }
+
+    private func issueClaimCode(_ playerId: String) {
+        busy = true; error = nil
+        Task {
+            do {
+                issuedClaimCodes[playerId] = try await web.claimCode(playerId: playerId)
+            } catch {
+                self.error = (error as? ScoreError)?.message ?? "Couldn't make a claim code."
             }
             busy = false
         }
@@ -1002,62 +1198,6 @@ struct LoginView: View {
                 profileNote = "Name saved"
             } catch {
                 self.error = (error as? ScoreError)?.message ?? "Couldn't save name."
-            }
-            busy = false
-        }
-    }
-
-    private func changePin() {
-        busy = true; error = nil; profileNote = nil
-        Task {
-            do {
-                _ = try await web.updateProfile(currentPin: currentPin, newPin: changedPin)
-                currentPin = ""; changedPin = ""
-                profileNote = "PIN changed"
-            } catch {
-                self.error = (error as? ScoreError)?.message ?? "Couldn't change PIN."
-            }
-            busy = false
-        }
-    }
-
-    private func login() {
-        busy = true; error = nil
-        Task {
-            do {
-                loggedInName = try await web.login(playerId: selectedPlayer, pin: pin)
-                pin = ""
-                await board.load()
-            } catch {
-                self.error = (error as? ScoreError)?.message ?? "Couldn't log in. Try again."
-            }
-            busy = false
-        }
-    }
-
-    private func signup() {
-        busy = true; error = nil
-        Task {
-            do {
-                loggedInName = try await web.signup(name: newName, pin: newPin)
-                newPin = ""
-                await board.load()
-            } catch {
-                self.error = (error as? ScoreError)?.message ?? "Couldn't create the account."
-            }
-            busy = false
-        }
-    }
-
-    private func loginByName() {
-        busy = true; error = nil
-        Task {
-            do {
-                loggedInName = try await web.loginName(name: newName, pin: newPin)
-                newPin = ""
-                await board.load()
-            } catch {
-                self.error = (error as? ScoreError)?.message ?? "Wrong name or PIN."
             }
             busy = false
         }
@@ -1200,6 +1340,7 @@ struct ScoreSheet: View {
 
 struct ScoreError: Error {
     let message: String
+    var needsSetup: Bool = false
 }
 
 // MARK: - Web view
@@ -1322,7 +1463,7 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
         if popup?.webView === webView { popup = nil }
     }
 
-    /// Saves through the scoreboard page itself so the PIN login session
+    /// Saves through the scoreboard page itself so the login session
     /// in the web view is used. Two steps, same as the site: read-batch
     /// issues a signed preview token, submit-batch confirms the score.
     private func ensureScoreboard() async {
@@ -1340,30 +1481,6 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
         for cookie in cookies { HTTPCookieStorage.shared.setCookie(cookie) }
     }
 
-    func login(playerId: String, pin: String) async throws -> String {
-        await ensureScoreboard()
-        let js = """
-        const r = await fetch('/api/login', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({playerId: playerId, pin: pin})
-        });
-        const j = await r.json().catch(() => ({}));
-        if (!r.ok) return JSON.stringify({ok: false, error: j.error || 'Log in failed'});
-        return JSON.stringify({ok: true, name: j.me && j.me.name});
-        """
-        let raw = try await webView.callAsyncJavaScript(
-            js, arguments: ["playerId": playerId, "pin": pin], in: nil, contentWorld: .page)
-        guard let text = raw as? String, let data = text.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { throw ScoreError(message: "Couldn't log in. Try again.") }
-        guard json["ok"] as? Bool == true else {
-            throw ScoreError(message: json["error"] as? String ?? "Couldn't log in.")
-        }
-        await syncCookies()
-        return json["name"] as? String ?? playerId
-    }
-
     func logout() async {
         await ensureScoreboard()
         _ = try? await webView.callAsyncJavaScript(
@@ -1375,30 +1492,60 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
     }
 
 
-    func appleLogin(token: String, playerId: String? = nil, pin: String? = nil) async throws -> String {
-        await ensureScoreboard()
-        let js = """
-        const body = {identityToken: token};
-        if (playerId && playerId.length) { body.playerId = playerId; body.pin = pin; }
-        const r = await fetch('/api/apple-login', {
-          method: 'POST', headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify(body)
-        });
-        const j = await r.json().catch(() => ({}));
-        if (!r.ok) return JSON.stringify({ok: false, error: j.error || 'Apple sign-in failed'});
-        return JSON.stringify({ok: true, name: j.me && j.me.name});
-        """
-        let raw = try await webView.callAsyncJavaScript(
-            js, arguments: ["token": token, "playerId": playerId ?? "", "pin": pin ?? ""],
-            in: nil, contentWorld: .page)
-        guard let text = raw as? String, let data = text.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { throw ScoreError(message: "Apple sign-in failed.") }
-        guard json["ok"] as? Bool == true else {
-            throw ScoreError(message: json["error"] as? String ?? "Apple sign-in failed.")
-        }
+    struct AuthResult {
+        let name: String
+        let joinedGroupId: String?
+        let inviteError: String?
+    }
+
+    private func authResult(_ json: [String: Any]) -> AuthResult {
+        AuthResult(name: (json["me"] as? [String: Any])?["name"] as? String ?? "Player",
+                   joinedGroupId: json["joinedGroupId"] as? String,
+                   inviteError: json["inviteError"] as? String)
+    }
+
+    /// Sign in with Apple. Throws ScoreError(needsSetup: true) when this
+    /// Apple account has no profile yet — caller shows name setup / claim.
+    func appleLogin(token: String, inviteCode: String? = nil) async throws -> AuthResult {
+        var payload: [String: Any] = ["identityToken": token]
+        if let inviteCode { payload["inviteCode"] = inviteCode }
+        let json = try await apiPost("/api/apple-login", payload)
         await syncCookies()
-        return json["name"] as? String ?? "Player"
+        return authResult(json)
+    }
+
+    func appleSignup(token: String, name: String, inviteCode: String? = nil) async throws -> AuthResult {
+        var payload: [String: Any] = ["identityToken": token, "name": name]
+        if let inviteCode { payload["inviteCode"] = inviteCode }
+        let json = try await apiPost("/api/apple-signup", payload)
+        await syncCookies()
+        return authResult(json)
+    }
+
+    func appleClaim(token: String, claimCode: String? = nil, playerId: String? = nil,
+                    pin: String? = nil, inviteCode: String? = nil) async throws -> AuthResult {
+        var payload: [String: Any] = ["identityToken": token]
+        if let claimCode { payload["claimCode"] = claimCode }
+        if let playerId { payload["playerId"] = playerId }
+        if let pin { payload["pin"] = pin }
+        if let inviteCode { payload["inviteCode"] = inviteCode }
+        let json = try await apiPost("/api/apple-claim", payload)
+        await syncCookies()
+        return authResult(json)
+    }
+
+    /// Admin: one-time claim code for a legacy profile.
+    func claimCode(playerId: String) async throws -> String {
+        let json = try await apiPost("/api/admin/claim-code", ["playerId": playerId])
+        guard let code = json["claimCode"] as? String
+        else { throw ScoreError(message: "Couldn't make a claim code.") }
+        return code
+    }
+
+    /// Owner/admin: create (or rotate) the group's invite link/code.
+    func createInviteCode(groupId: String, rotate: Bool = false) async throws {
+        _ = try await apiPost("/api/groups/invite-code",
+                              ["groupId": groupId, "rotate": rotate])
     }
 
     func setAvatar(_ image: String?) async throws {
@@ -1420,7 +1567,7 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
         else { throw ScoreError(message: "Couldn't save photo. Log in first.") }
     }
 
-    /// POST JSON to the scoreboard API through the web view so the PIN
+    /// POST JSON to the scoreboard API through the web view so the login
     /// session cookie is used. Returns parsed JSON object.
     func apiPost(_ path: String, _ payload: [String: Any]) async throws -> [String: Any] {
         await ensureScoreboard()
@@ -1442,7 +1589,8 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
               let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any]
         else { throw ScoreError(message: "Request failed. Try again.") }
         if json["ok"] as? Bool == false {
-            throw ScoreError(message: json["error"] as? String ?? "Request failed.")
+            throw ScoreError(message: json["error"] as? String ?? "Request failed.",
+                             needsSetup: json["needsSetup"] as? Bool ?? false)
         }
         return json
     }
@@ -1466,26 +1614,10 @@ final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigation
         if let max { payload["max"] = max }
         _ = try await apiPost("/api/groups/games", payload)
     }
-    func signup(name: String, pin: String) async throws -> String {
-        let json = try await apiPost("/api/signup", ["name": name, "pin": pin])
-        await syncCookies()
+    func updateProfile(name: String) async throws -> String {
+        let json = try await apiPost("/api/profile", ["name": name])
         return (json["me"] as? [String: Any])?["name"] as? String ?? name
     }
-    func updateProfile(name: String? = nil, currentPin: String? = nil,
-                       newPin: String? = nil) async throws -> String {
-        var payload: [String: Any] = [:]
-        if let name { payload["name"] = name }
-        if let currentPin { payload["currentPin"] = currentPin }
-        if let newPin { payload["newPin"] = newPin }
-        let json = try await apiPost("/api/profile", payload)
-        return (json["me"] as? [String: Any])?["name"] as? String ?? name ?? ""
-    }
-    func loginName(name: String, pin: String) async throws -> String {
-        let json = try await apiPost("/api/login-name", ["name": name, "pin": pin])
-        await syncCookies()
-        return (json["me"] as? [String: Any])?["name"] as? String ?? name
-    }
-
     func resetStandings(groupId: String) async throws {
         _ = try await apiPost("/api/groups/reset-standings", ["groupId": groupId])
     }
