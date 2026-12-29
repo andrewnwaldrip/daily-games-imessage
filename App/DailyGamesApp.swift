@@ -8,7 +8,7 @@ struct DailyGamesApp: App {
             TabView {
                 BoardView()
                     .tabItem { Label("Board", systemImage: "list.number") }
-                WebView(url: URL(string: "https://daily-games-scoreboard.vercel.app") ?? URL(fileURLWithPath: "/"))
+                PlayView()
                     .tabItem { Label("Play", systemImage: "gamecontroller") }
             }
         }
@@ -79,33 +79,79 @@ struct BoardView: View {
     }
 }
 
+struct PlayView: View {
+    @StateObject private var model = WebViewModel()
+    private let homeURL = URL(string: "https://daily-games-scoreboard.vercel.app")!
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 24) {
+                Button { model.webView?.goBack() } label: {
+                    Image(systemName: "chevron.left")
+                }.disabled(!model.canGoBack)
+                Button { model.webView?.goForward() } label: {
+                    Image(systemName: "chevron.right")
+                }.disabled(!model.canGoForward)
+                Spacer()
+                Button { model.webView?.load(URLRequest(url: homeURL)) } label: {
+                    Label("Scoreboard", systemImage: "house")
+                }
+                Spacer()
+                Button { model.webView?.reload() } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+            }
+            .font(.body.weight(.semibold))
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(.bar)
+            Divider()
+            WebView(url: homeURL, model: model)
+        }
+    }
+}
+
+@MainActor
+final class WebViewModel: NSObject, ObservableObject, WKUIDelegate, WKNavigationDelegate {
+    @Published var canGoBack = false
+    @Published var canGoForward = false
+    weak var webView: WKWebView?
+
+    private func update() {
+        canGoBack = webView?.canGoBack ?? false
+        canGoForward = webView?.canGoForward ?? false
+    }
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { update() }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { update() }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { update() }
+
+    // window.open() / target="_blank" links (the Play buttons) have no
+    // new-window UI in a bare WKWebView, so load them in place.
+    func webView(_ webView: WKWebView,
+                 createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction,
+                 windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
+            webView.load(URLRequest(url: url))
+        }
+        return nil
+    }
+}
+
 struct WebView: UIViewRepresentable {
     let url: URL
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    @ObservedObject var model: WebViewModel
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
         let v = WKWebView(frame: .zero, configuration: config)
-        v.uiDelegate = context.coordinator
+        v.uiDelegate = model
+        v.navigationDelegate = model
         v.allowsBackForwardNavigationGestures = true
+        model.webView = v
         v.load(URLRequest(url: url))
         return v
     }
     func updateUIView(_ v: WKWebView, context: Context) {}
-
-    final class Coordinator: NSObject, WKUIDelegate {
-        // window.open() / target="_blank" links (the Play buttons) have no
-        // new-window UI in a bare WKWebView, so load them in place.
-        func webView(_ webView: WKWebView,
-                     createWebViewWith configuration: WKWebViewConfiguration,
-                     for navigationAction: WKNavigationAction,
-                     windowFeatures: WKWindowFeatures) -> WKWebView? {
-            if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
-                webView.load(URLRequest(url: url))
-            }
-            return nil
-        }
-    }
 }
