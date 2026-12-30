@@ -130,6 +130,11 @@ struct StateResponse: Decodable {
             let points: Double
             let dailyWins: Int
             let daysPlayed: Int
+            // Per-user logging streak (consecutive days with >=1 score;
+            // today or yesterday keeps it alive). Optional for safety.
+            let streak: Int?
+            let longestStreak: Int?
+            let streakAtRisk: Bool?
         }
         struct Today: Decodable {
             struct Total: Decodable { let id: String; let total: Double }
@@ -215,6 +220,9 @@ final class BoardModel: ObservableObject {
     }
     func name(of playerId: String) -> String {
         state?.players.first { $0.id == playerId }?.name ?? playerId
+    }
+    func streakRow(of playerId: String) -> StateResponse.Overall.Row? {
+        state?.overall.all.first { $0.id == playerId }
     }
 
     func scores(for game: String) -> [StateResponse.Score] {
@@ -582,6 +590,11 @@ struct BoardView: View {
                                             .frame(width: 20).monospacedDigit()
                                         AvatarView(name: model.name(of: t.id), avatar: model.avatar(of: t.id))
                                         Text(model.name(of: t.id)).fontWeight(i == 0 && t.total > 0 ? .bold : .regular)
+                                        if let st = model.streakRow(of: t.id), (st.streak ?? 0) > 0 {
+                                            Label("\(st.streak ?? 0)", systemImage: "flame.fill")
+                                                .font(.footnote.weight(.semibold)).foregroundStyle(.orange)
+                                                .accessibilityLabel("\(st.streak ?? 0) day streak")
+                                        }
                                         if state.overall.today.winnerIds.contains(t.id) && t.total > 0 {
                                             Image(systemName: "trophy.fill").foregroundStyle(.yellow).font(.footnote)
                                         }
@@ -610,6 +623,8 @@ struct BoardView: View {
                                             Text(row.name).fontWeight(.semibold)
                                             Text("\(row.dailyWins) daily wins · \(row.daysPlayed) days played")
                                                 .font(.caption).foregroundStyle(.secondary)
+                                            Text("🔥 \(row.streak ?? 0)-day streak · best \(row.longestStreak ?? 0)\(row.streakAtRisk == true ? " · log today to keep it" : "")")
+                                                .font(.caption).foregroundStyle(.orange)
                                         }
                                         Spacer()
                                         Text("\(Int(row.points))").font(.title3.weight(.bold)).monospacedDigit()
@@ -1162,6 +1177,14 @@ struct LoginView: View {
                         }
                         if board.state?.me?.avatar != nil {
                             Button("Remove profile picture", role: .destructive) { setAvatar(nil) }.disabled(busy)
+                        }
+                    }
+                    if let meId = board.state?.me?.id, let st = board.streakRow(of: meId) {
+                        Section("Your streak") {
+                            Label("\(st.streak ?? 0)-day logging streak", systemImage: "flame.fill")
+                                .foregroundStyle(.orange)
+                            Text("Best: \(st.longestStreak ?? 0) days\(st.streakAtRisk == true ? " · log today to keep it alive" : "")")
+                                .foregroundStyle(.secondary)
                         }
                     }
                     Section("Edit profile") {
