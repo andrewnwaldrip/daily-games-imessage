@@ -14,7 +14,6 @@ targets:
         com.apple.developer.applesignin: [Default]
         aps-environment: production
         com.apple.developer.associated-domains: [applinks:daily-games-scoreboard.vercel.app]
-        com.apple.security.application-groups: [group.com.drewhou.dailygames]
     resources: [App/Assets.xcassets]
     dependencies:
       - target: DailyGamesWidget
@@ -33,10 +32,6 @@ targets:
     type: app-extension
     platform: iOS
     sources: [Widget]
-    entitlements:
-      path: Widget/DailyGamesWidget.entitlements
-      properties:
-        com.apple.security.application-groups: [group.com.drewhou.dailygames]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.drewhou.dailygames.widget
