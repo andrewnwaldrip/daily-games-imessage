@@ -411,11 +411,16 @@ struct BoardView: View {
                         groupSection(state)
                         logScoresButton
                         gamesSection(state)
+                        // Absorb any extra height (right column is taller)
+                        // so sections stay top-packed at compact spacing
+                        // instead of spreading out to fill the column.
+                        Spacer(minLength: 0)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     VStack(alignment: .leading, spacing: 20) {
                         leaderboardSection(state)
                         standingsSection(state)
+                        Spacer(minLength: 0)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -790,35 +795,41 @@ struct SwipeRemoveRow<Content: View>: View {
     }
 
     var body: some View {
-        ZStack(alignment: .trailing) {
-            if enabled {
-                Button(role: .destructive) {
-                    isOpen = false
-                    onRemove()
-                } label: {
-                    VStack(spacing: 2) {
-                        Image(systemName: "trash")
-                        Text("Remove").font(.caption.weight(.semibold))
+        // Remove button lives in the content's background so its
+        // maxHeight: .infinity fills the card's height only. As a
+        // ZStack sibling it made the whole row greedily expand
+        // vertically whenever the parent offered extra height
+        // (e.g. the wide two-column Board), spreading game cards
+        // far apart.
+        content()
+            .offset(x: enabled ? offset : 0)
+            .background(alignment: .trailing) {
+                if enabled {
+                    Button(role: .destructive) {
+                        isOpen = false
+                        onRemove()
+                    } label: {
+                        VStack(spacing: 2) {
+                            Image(systemName: "trash")
+                            Text("Remove").font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .frame(width: reveal)
+                        .frame(maxHeight: .infinity)
+                        .background(.red, in: RoundedRectangle(cornerRadius: 14))
                     }
-                    .foregroundStyle(.white)
-                    .frame(width: reveal)
-                    .frame(maxHeight: .infinity)
-                    .background(.red, in: RoundedRectangle(cornerRadius: 14))
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Remove game")
+                    .opacity(offset < -4 ? 1 : 0)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Remove game")
-                .opacity(offset < -4 ? 1 : 0)
             }
-            content()
-                .offset(x: enabled ? offset : 0)
-                .overlay {
-                    if enabled && (isOpen || dragging) {
-                        Color.clear.contentShape(Rectangle())
-                            .onTapGesture { withAnimation(.spring(duration: 0.3)) { isOpen = false } }
-                    }
+            .overlay {
+                if enabled && (isOpen || dragging) {
+                    Color.clear.contentShape(Rectangle())
+                        .onTapGesture { withAnimation(.spring(duration: 0.3)) { isOpen = false } }
                 }
-        }
-        .clipped()
+            }
+            .clipped()
         .simultaneousGesture(swipe)
         .accessibilityAction(named: "Remove game") { if enabled { onRemove() } }
     }
