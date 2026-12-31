@@ -788,6 +788,13 @@ struct SwipeRemoveRow<Content: View>: View {
     @ViewBuilder let content: () -> Content
     @State private var dragX: CGFloat = 0
     @State private var dragging = false
+    // True from the moment a horizontal swipe is claimed until shortly
+    // after it ends. The content is a Button (tap = play), and a
+    // simultaneous DragGesture does not cancel it — without this, lifting
+    // your finger after swiping left also fired the Button and opened
+    // the game. Blocking hit testing on the content while suppressed
+    // (including at touch-up) keeps only clean taps playing.
+    @State private var suppressTap = false
     private let reveal: CGFloat = 88
 
     private var offset: CGFloat {
@@ -802,6 +809,11 @@ struct SwipeRemoveRow<Content: View>: View {
         // (e.g. the wide two-column Board), spreading game cards
         // far apart.
         content()
+            // No taps reach the play Button while swiping, just after a
+            // swipe, or while Remove is revealed (tap then just closes
+            // via the overlay below). Remove button is in the background,
+            // so it stays tappable.
+            .allowsHitTesting(!(enabled && (dragging || suppressTap || isOpen)))
             .offset(x: enabled ? offset : 0)
             .background(alignment: .trailing) {
                 if enabled {
@@ -840,12 +852,26 @@ struct SwipeRemoveRow<Content: View>: View {
                 guard enabled else { return }
                 // Only claim clearly-horizontal drags; vertical = scroll.
                 guard dragging || abs(value.translation.width) > abs(value.translation.height) * 1.5 else { return }
-                dragging = true
+                if !dragging {
+                    dragging = true
+                    suppressTap = true
+                    // Safety net: never leave taps suppressed if the
+                    // gesture is cancelled without onEnded firing.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                        if !dragging { suppressTap = false }
+                    }
+                }
                 dragX = value.translation.width
             }
             .onEnded { value in
                 guard dragging else { return }
                 dragging = false
+                // Keep suppressing through touch-up so the Button action
+                // can't fire from the swipe's finger lift; a real tap
+                // right after still registers after this short window.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    suppressTap = false
+                }
                 let projected = offset + (value.predictedEndTranslation.width - value.translation.width) * 0.3
                 withAnimation(.spring(duration: 0.3)) {
                     isOpen = projected < -reveal / 2
