@@ -5,12 +5,101 @@ import AuthenticationServices
 import PhotosUI
 import StoreKit
 import SafariServices
+import UserNotifications
 
 private let scoreboardURL = URL(string: "https://daily-games-scoreboard.vercel.app")!
 private let gameOrder = ["krillion", "umps", "wordle"]
 
+
+// MARK: - Push notifications
+// Chat messages, score logs, and the evening hasn't-played reminder.
+// Permission is asked from the Login tab toggle (in context, after
+// sign-in), never cold at launch. The device token is uploaded tied to
+// the signed-in player; the server sends via APNs.
+@MainActor
+final class PushManager: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
+    static let shared = PushManager()
+    @Published var authorization: UNAuthorizationStatus = .notDetermined
+    /// Set when a notification is tapped; ContentView routes the tab.
+    @Published var requestedTab: Int?
+    @Published var requestedGroupId: String?
+    private var deviceToken: String? {
+        get { UserDefaults.standard.string(forKey: "dg-push-token") }
+        set { UserDefaults.standard.set(newValue, forKey: "dg-push-token") }
+    }
+    var isEnabled: Bool { authorization == .authorized || authorization == .provisional }
+
+    func refreshStatus() async {
+        authorization = await UNUserNotificationCenter.current()
+            .notificationSettings().authorizationStatus
+        if isEnabled { UIApplication.shared.registerForRemoteNotifications() }
+    }
+    func requestPermission() async {
+        let granted = (try? await UNUserNotificationCenter.current()
+            .requestAuthorization(options: [.alert, .sound, .badge])) ?? false
+        await refreshStatus()
+        if granted { UIApplication.shared.registerForRemoteNotifications() }
+    }
+    func didRegister(tokenData: Data) {
+        deviceToken = tokenData.map { String(format: "%02x", $0) }.joined()
+        Task { await uploadToken() }
+    }
+    /// Upload (or re-upload after sign-in) the token for the current
+    /// session. Safe to call repeatedly; server upserts.
+    func uploadToken() async {
+        guard isEnabled, let token = deviceToken else { return }
+        await post(path: "api/push/register", token: token)
+    }
+    func unregister() async {
+        guard let token = deviceToken else { return }
+        await post(path: "api/push/unregister", token: token)
+    }
+    private func post(path: String, token: String) async {
+        var request = URLRequest(url: scoreboardURL.appendingPathComponent(path))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: ["token": token])
+        _ = try? await URLSession.shared.data(for: request)
+    }
+    // Show banners even while the app is open (chat/score from the boys).
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions { [.banner, .sound] }
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse
+    ) async {
+        let info = response.notification.request.content.userInfo
+        let type = info["type"] as? String
+        let groupId = info["groupId"] as? String
+        await MainActor.run {
+            requestedGroupId = groupId
+            requestedTab = (type == "chat") ? 1 : 0
+        }
+    }
+}
+
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        UNUserNotificationCenter.current().delegate = PushManager.shared
+        Task { await PushManager.shared.refreshStatus() }
+        return true
+    }
+    func application(_ application: UIApplication,
+                     didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+        Task { @MainActor in PushManager.shared.didRegister(tokenData: deviceToken) }
+    }
+    func application(_ application: UIApplication,
+                     didFailToRegisterForRemoteNotificationsWithError error: Error) {
+        // Simulator / no push capability yet — app works without it.
+    }
+}
+
 @main
 struct DailyGamesApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     var body: some Scene {
         WindowGroup { ContentView() }
     }
@@ -22,6 +111,7 @@ struct ContentView: View {
     @State private var promptGame: ScorePrompt?
     @StateObject private var board = BoardModel()
     @StateObject private var web = WebViewModel()
+    @ObservedObject private var push = PushManager.shared
 
     var body: some View {
         TabView(selection: $tab) {
@@ -43,6 +133,18 @@ struct ContentView: View {
             .tag(2)
         }
         .tint(.indigo)
+        .task {
+            await board.load()
+            if board.state?.me != nil { await push.uploadToken() }
+        }
+        .onChange(of: push.requestedTab) { _, newTab in
+            guard let newTab else { return }
+            if let gid = push.requestedGroupId { board.selectGroup(gid) }
+            tab = newTab
+            push.requestedTab = nil
+            push.requestedGroupId = nil
+            Task { await board.load() }
+        }
         .fullScreenCover(item: $playingGame, onDismiss: {
             if let game = web.lastPlayedGame {
                 web.lastPlayedGame = nil
@@ -1485,6 +1587,7 @@ struct LoginView: View {
     @State private var legacyPin = ""
     @State private var claimCode = ""
     @State private var issuedClaimCodes: [String: String] = [:]
+    @ObservedObject private var push = PushManager.shared
 
     private var meName: String? { loggedInName ?? board.state?.me?.name }
     private var unlinkedPlayers: [StateResponse.Player] {
@@ -1574,6 +1677,25 @@ struct LoginView: View {
                         } footer: {
                             Text("Send each code privately to that person only — anyone with it can claim their profile. Works once, expires in 7 days. Making a new code kills the old one.")
                         }
+                    }
+                    Section {
+                        if push.isEnabled {
+                            Label("Notifications on", systemImage: "bell.fill")
+                                .foregroundStyle(.green)
+                        } else if push.authorization == .denied {
+                            Label("Notifications off in Settings", systemImage: "bell.slash")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Button {
+                                Task { await push.requestPermission() }
+                            } label: {
+                                Label("Turn on notifications", systemImage: "bell")
+                            }
+                        }
+                    } header: {
+                        Text("Notifications")
+                    } footer: {
+                        Text("Chat messages, when someone logs their scores, and an evening reminder if you haven't played.")
                     }
                     Section {
                         Button("Log out", role: .destructive) { logout() }.disabled(busy)
@@ -1685,6 +1807,7 @@ struct LoginView: View {
             .frame(maxWidth: .infinity)
             .navigationTitle("Login")
             .task {
+                await push.refreshStatus()
                 await web.syncCookies()
                 await board.load()
                 if editName.isEmpty { editName = board.state?.me?.name ?? "" }
@@ -1728,6 +1851,8 @@ struct LoginView: View {
 
     private func finish(_ result: WebViewModel.AuthResult) async {
         loggedInName = result.name
+        await push.refreshStatus()
+        await push.uploadToken()
         pendingAppleToken = nil
         setupMode = nil
         legacyPin = ""; claimCode = ""
@@ -1846,6 +1971,7 @@ struct LoginView: View {
     private func logout() {
         busy = true; error = nil
         Task {
+            await push.unregister()
             await web.logout()
             loggedInName = nil
             await board.load()

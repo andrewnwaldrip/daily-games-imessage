@@ -12,6 +12,7 @@ targets:
       path: App/DailyGames.entitlements
       properties:
         com.apple.developer.applesignin: [Default]
+        aps-environment: production
         com.apple.developer.associated-domains: [applinks:daily-games-scoreboard.vercel.app]
     resources: [App/Assets.xcassets]
     settings:
