@@ -906,6 +906,7 @@ struct ChatView: View {
     @FocusState private var inputFocused: Bool
 
     private var groupId: String { board.selectedGroupId }
+    private var groupName: String { board.state?.group?.name ?? "Chat" }
     private var meId: String? { board.state?.me?.id }
 
     var body: some View {
@@ -931,15 +932,26 @@ struct ChatView: View {
                     .padding(16)
                     .frame(maxWidth: 800)
                     .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
+                    .onTapGesture { inputFocused = false }
                 }
+                .scrollDismissesKeyboard(.interactively)
                 .refreshable { await load(full: true) }
                 .onChange(of: messages.count) { _, _ in scrollToLatest(proxy) }
                 .onAppear { scrollToLatest(proxy) }
             }
-            .navigationTitle(board.state?.group?.name ?? "Chat")
+            .navigationTitle("Chat")
             .navigationBarTitleDisplayMode(.inline)
+            .safeAreaInset(edge: .top) { groupHeader }
             .safeAreaInset(edge: .bottom) { inputBar }
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") { inputFocused = false }
+                }
+            }
         }
+        .onDisappear { inputFocused = false }
         // Poll while the chat tab is on screen; switching groups reloads.
         .task(id: groupId) {
             await web.syncCookies()
@@ -989,9 +1001,32 @@ struct ChatView: View {
         }
     }
 
+    private var groupHeader: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(groupName)
+                .font(.headline)
+                .lineLimit(1)
+            Text("Group chat")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: 800, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 16).padding(.vertical, 8)
+        .background(.bar)
+    }
+
     private var inputBar: some View {
         HStack(alignment: .bottom, spacing: 10) {
-            TextField("Message…", text: $draft, axis: .vertical)
+            if inputFocused {
+                Button { inputFocused = false } label: {
+                    Image(systemName: "chevron.down.circle.fill")
+                        .font(.title)
+                        .foregroundStyle(.secondary)
+                }
+                .accessibilityLabel("Hide keyboard")
+            }
+            TextField("Message \(groupName)…", text: $draft, axis: .vertical)
                 .lineLimit(1...4)
                 .focused($inputFocused)
                 .padding(.horizontal, 12).padding(.vertical, 9)
