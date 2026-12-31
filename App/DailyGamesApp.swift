@@ -396,263 +396,317 @@ struct BoardView: View {
         }
     }
 
+    // iPhone Duo / wide screens: two columns once there's room.
+    // Compact (folded / regular iPhone portrait) keeps the original
+    // single-column order exactly. Width comes from GeometryReader so
+    // folding/unfolding or rotating re-lays out live; state lives in
+    // BoardModel/@State here, so nothing is lost on resize.
+    @ViewBuilder
+    private func boardContent(_ state: StateResponse, wide: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 20) {
+            headerSection()
+            if wide {
+                HStack(alignment: .top, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 20) {
+                        groupSection(state)
+                        logScoresButton
+                        gamesSection(state)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 20) {
+                        leaderboardSection(state)
+                        standingsSection(state)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else {
+                groupSection(state)
+                logScoresButton
+                gamesSection(state)
+                leaderboardSection(state)
+                standingsSection(state)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func headerSection() -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+        Text(model.dateLabel)
+            .font(.title2.weight(.bold))
+        Text("Play every game. Highest points wins the day.")
+            .font(.subheadline).foregroundStyle(.secondary)
+    }
+    }
+
+    @ViewBuilder
+    private func groupSection(_ state: StateResponse) -> some View {
+    // Group switcher: multiple groups, create/join
+    VStack(alignment: .leading, spacing: 10) {
+        HStack {
+            Text("Group").font(.headline)
+            Spacer()
+            Menu {
+                Button("Create group") { groupSheet = .create }
+                Button("Join with code") { groupSheet = .join }
+                if canManageGames {
+                    Button("Add game") { groupSheet = .addGame }
+                }
+                if state.group?.isMember == true {
+                    Button("Leave group", role: .destructive) {
+                        showLeaveConfirm = true
+                    }
+                }
+            } label: {
+                Image(systemName: "plus.circle.fill").font(.title3)
+            }
+            .accessibilityLabel("Group options")
+        }
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(state.groups ?? [], id: \.id) { g in
+                    Button { model.selectGroup(g.id) } label: {
+                        Text("\(g.name) · \(g.memberCount)")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 12).padding(.vertical, 7)
+                            .background(g.id == model.selectedGroupId
+                                        ? Color.indigo : Color.secondary.opacity(0.15),
+                                        in: Capsule())
+                            .foregroundStyle(g.id == model.selectedGroupId
+                                             ? .white : .primary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        if let code = state.group?.code {
+            HStack(spacing: 12) {
+                Text("Invite code: \(code)").font(.footnote)
+                    .foregroundStyle(.secondary)
+                ShareLink(item: inviteText(state)) {
+                    Label("Share invite", systemImage: "square.and.arrow.up")
+                        .font(.footnote.weight(.semibold))
+                }
+                if state.group?.isOwner == true || state.me?.admin == true {
+                    Button("New link") { showRotateConfirm = true }
+                        .font(.footnote)
+                        .confirmationDialog("Replace invite link?",
+                                            isPresented: $showRotateConfirm,
+                                            titleVisibility: .visible) {
+                            Button("Replace link", role: .destructive) {
+                                Task {
+                                    try? await web.createInviteCode(groupId: model.selectedGroupId, rotate: true)
+                                    await model.load()
+                                }
+                            }
+                            Button("Cancel", role: .cancel) {}
+                        } message: {
+                            Text("The old invite link and code stop working.")
+                        }
+                }
+            }
+        } else if state.group?.isOwner == true || state.me?.admin == true {
+            Button {
+                Task {
+                    try? await web.createInviteCode(groupId: model.selectedGroupId)
+                    await model.load()
+                }
+            } label: {
+                Label("Create invite link", systemImage: "link")
+                    .font(.footnote.weight(.semibold))
+            }
+        }
+        if let pending = model.pendingInviteCode, state.me == nil {
+            Text("Invite \(pending) saved — Sign in with Apple on the Login tab and you'll join automatically.")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+        if state.me == nil {
+            Text("Sign in with Apple on the Login tab to create or join a group.")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+        if let groupNote {
+            Text(groupNote).font(.footnote).foregroundStyle(.secondary)
+        }
+        if state.group?.isMember == true {
+            Button(role: .destructive) { showLeaveConfirm = true } label: {
+                Label("Leave \(state.group?.name ?? "group")",
+                      systemImage: "rectangle.portrait.and.arrow.right")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+        }
+    }
+    .padding(16)
+    .background(.background.secondary, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var logScoresButton: some View {
+    Button { showLog = true } label: {
+        Label("Log scores", systemImage: "square.and.pencil")
+            .font(.headline).frame(maxWidth: .infinity)
+    }
+    .buttonStyle(.borderedProminent)
+    .controlSize(.large)
+    }
+
+    @ViewBuilder
+    private func gamesSection(_ state: StateResponse) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+        HStack {
+            Text("Games").font(.headline)
+            Spacer()
+            if canManageGames {
+                Button { groupSheet = .addGame } label: {
+                    Label("Add game", systemImage: "plus")
+                        .font(.footnote.weight(.semibold))
+                }
+            }
+        }
+        if model.games.isEmpty {
+            Text("No games in this group right now.\(canManageGames ? " Add one to get playing." : "")")
+                .font(.subheadline).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+                .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
+        }
+        ForEach(model.games, id: \.key) { game in
+            SwipeRemoveRow(enabled: canManageGames,
+                           isOpen: Binding(get: { openGameKey == game.key },
+                                           set: { openGameKey = $0 ? game.key : nil }),
+                           onRemove: { gameToRemove = (game.key, game.info.name) }) {
+                Button { play(game.key) } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: gameIcon(game.key))
+                            .font(.title3).foregroundStyle(.indigo).frame(width: 32)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(game.info.name).font(.body.weight(.semibold)).foregroundStyle(.primary)
+                            Text(model.summary(for: game.key))
+                                .font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(14)
+                .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
+            }
+        }
+        if canManageGames, let removed = state.group?.removedGames, !removed.isEmpty {
+            Text("Removed games — history kept, re-add to count again.")
+                .font(.footnote).foregroundStyle(.secondary)
+            ForEach(removed, id: \.id) { game in
+                HStack(spacing: 12) {
+                    Text(game.name).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Re-add") { readdGame(game) }
+                        .font(.footnote.weight(.semibold))
+                }
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
+            }
+        }
+        Text(canManageGames ? "Tap a game to play. Swipe left to remove." : "Tap a game to play. Log in once on the Login tab with Apple.")
+            .font(.footnote).foregroundStyle(.secondary)
+    }
+    }
+
+    @ViewBuilder
+    private func leaderboardSection(_ state: StateResponse) -> some View {
+    // Daily leaderboard — always visible
+    VStack(alignment: .leading, spacing: 10) {
+        Text("Today's leaderboard").font(.headline)
+        let totals = state.overall.today.totals.sorted { $0.total > $1.total }
+        if totals.allSatisfy({ $0.total == 0 }) {
+            Text("No scores yet today. Be first.")
+                .font(.subheadline).foregroundStyle(.secondary)
+        }
+        ForEach(Array(totals.enumerated()), id: \.element.id) { i, t in
+            HStack(spacing: 12) {
+                Text("\(i + 1)").foregroundStyle(.secondary)
+                    .frame(width: 20).monospacedDigit()
+                AvatarView(name: model.name(of: t.id), avatar: model.avatar(of: t.id))
+                Text(model.name(of: t.id)).fontWeight(i == 0 && t.total > 0 ? .bold : .regular)
+                if let st = model.streakRow(of: t.id), (st.streak ?? 0) > 0 {
+                    Label("\(st.streak ?? 0)", systemImage: "flame.fill")
+                        .font(.footnote.weight(.semibold)).foregroundStyle(.orange)
+                        .accessibilityLabel("\(st.streak ?? 0) day streak")
+                }
+                if state.overall.today.winnerIds.contains(t.id) && t.total > 0 {
+                    Image(systemName: "trophy.fill").foregroundStyle(.yellow).font(.footnote)
+                }
+                Spacer()
+                Text("\(Int(t.total)) pts").fontWeight(.semibold).monospacedDigit()
+            }
+            if i < totals.count - 1 { Divider() }
+        }
+    }
+    .padding(16)
+    .background(.background.secondary, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    @ViewBuilder
+    private func standingsSection(_ state: StateResponse) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+        Text("Standings").font(.headline)
+        Picker("Range", selection: $range) {
+            Text("7 days").tag("d7")
+            Text("30 days").tag("d30")
+            Text("All time").tag("all")
+        }
+        .pickerStyle(.segmented)
+        ForEach(Array(rows(state).enumerated()), id: \.element.id) { i, row in
+            HStack(spacing: 12) {
+                Text("\(i + 1)").foregroundStyle(.secondary).frame(width: 20).monospacedDigit()
+                AvatarView(name: row.name, avatar: model.avatar(of: row.id))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(row.name).fontWeight(.semibold)
+                    Text("\(row.dailyWins) daily wins · \(row.daysPlayed) days played")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text("🔥 \(row.streak ?? 0)-day streak · best \(row.longestStreak ?? 0)\(row.streakAtRisk == true ? " · log today to keep it" : "")")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+                Spacer()
+                Text("\(Int(row.points))").font(.title3.weight(.bold)).monospacedDigit()
+            }
+            if i < rows(state).count - 1 { Divider() }
+        }
+        if let resetAt = state.group?.standingsResetAt {
+            Text("Standings reset \(String(resetAt.prefix(10))) — only scores logged after that count.")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+        if state.me?.admin == true || state.group?.isOwner == true {
+            Divider()
+            Button(role: .destructive) { showResetConfirm = true } label: {
+                if resetBusy { ProgressView() }
+                else { Label("Reset all-time standings", systemImage: "arrow.counterclockwise") }
+            }
+            .disabled(resetBusy)
+            Text("Admin: points, wins and averages restart from zero for this group. History, today's board and personal bests stay.")
+                .font(.footnote).foregroundStyle(.secondary)
+            if let resetNote {
+                Text(resetNote).font(.footnote).foregroundStyle(.green)
+            }
+        }
+    }
+    .padding(16)
+    .background(.background.secondary, in: RoundedRectangle(cornerRadius: 16))
+    }
+
     var body: some View {
         NavigationStack {
             Group {
                 if let state = model.state {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 20) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(model.dateLabel)
-                                    .font(.title2.weight(.bold))
-                                Text("Play every game. Highest points wins the day.")
-                                    .font(.subheadline).foregroundStyle(.secondary)
-                            }
-
-                            // Group switcher: multiple groups, create/join
-                            VStack(alignment: .leading, spacing: 10) {
-                                HStack {
-                                    Text("Group").font(.headline)
-                                    Spacer()
-                                    Menu {
-                                        Button("Create group") { groupSheet = .create }
-                                        Button("Join with code") { groupSheet = .join }
-                                        if canManageGames {
-                                            Button("Add game") { groupSheet = .addGame }
-                                        }
-                                        if state.group?.isMember == true {
-                                            Button("Leave group", role: .destructive) {
-                                                showLeaveConfirm = true
-                                            }
-                                        }
-                                    } label: {
-                                        Image(systemName: "plus.circle.fill").font(.title3)
-                                    }
-                                    .accessibilityLabel("Group options")
-                                }
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 8) {
-                                        ForEach(state.groups ?? [], id: \.id) { g in
-                                            Button { model.selectGroup(g.id) } label: {
-                                                Text("\(g.name) · \(g.memberCount)")
-                                                    .font(.subheadline.weight(.semibold))
-                                                    .padding(.horizontal, 12).padding(.vertical, 7)
-                                                    .background(g.id == model.selectedGroupId
-                                                                ? Color.indigo : Color.secondary.opacity(0.15),
-                                                                in: Capsule())
-                                                    .foregroundStyle(g.id == model.selectedGroupId
-                                                                     ? .white : .primary)
-                                            }
-                                            .buttonStyle(.plain)
-                                        }
-                                    }
-                                }
-                                if let code = state.group?.code {
-                                    HStack(spacing: 12) {
-                                        Text("Invite code: \(code)").font(.footnote)
-                                            .foregroundStyle(.secondary)
-                                        ShareLink(item: inviteText(state)) {
-                                            Label("Share invite", systemImage: "square.and.arrow.up")
-                                                .font(.footnote.weight(.semibold))
-                                        }
-                                        if state.group?.isOwner == true || state.me?.admin == true {
-                                            Button("New link") { showRotateConfirm = true }
-                                                .font(.footnote)
-                                                .confirmationDialog("Replace invite link?",
-                                                                    isPresented: $showRotateConfirm,
-                                                                    titleVisibility: .visible) {
-                                                    Button("Replace link", role: .destructive) {
-                                                        Task {
-                                                            try? await web.createInviteCode(groupId: model.selectedGroupId, rotate: true)
-                                                            await model.load()
-                                                        }
-                                                    }
-                                                    Button("Cancel", role: .cancel) {}
-                                                } message: {
-                                                    Text("The old invite link and code stop working.")
-                                                }
-                                        }
-                                    }
-                                } else if state.group?.isOwner == true || state.me?.admin == true {
-                                    Button {
-                                        Task {
-                                            try? await web.createInviteCode(groupId: model.selectedGroupId)
-                                            await model.load()
-                                        }
-                                    } label: {
-                                        Label("Create invite link", systemImage: "link")
-                                            .font(.footnote.weight(.semibold))
-                                    }
-                                }
-                                if let pending = model.pendingInviteCode, state.me == nil {
-                                    Text("Invite \(pending) saved — Sign in with Apple on the Login tab and you'll join automatically.")
-                                        .font(.footnote).foregroundStyle(.secondary)
-                                }
-                                if state.me == nil {
-                                    Text("Sign in with Apple on the Login tab to create or join a group.")
-                                        .font(.footnote).foregroundStyle(.secondary)
-                                }
-                                if let groupNote {
-                                    Text(groupNote).font(.footnote).foregroundStyle(.secondary)
-                                }
-                                if state.group?.isMember == true {
-                                    Button(role: .destructive) { showLeaveConfirm = true } label: {
-                                        Label("Leave \(state.group?.name ?? "group")",
-                                              systemImage: "rectangle.portrait.and.arrow.right")
-                                            .font(.subheadline.weight(.semibold))
-                                            .frame(maxWidth: .infinity)
-                                    }
-                                    .buttonStyle(.bordered)
-                                }
-                            }
-                            .padding(16)
-                            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 16))
-
-                            Button { showLog = true } label: {
-                                Label("Log scores", systemImage: "square.and.pencil")
-                                    .font(.headline).frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.large)
-
-                            VStack(alignment: .leading, spacing: 10) {
-                                HStack {
-                                    Text("Games").font(.headline)
-                                    Spacer()
-                                    if canManageGames {
-                                        Button { groupSheet = .addGame } label: {
-                                            Label("Add game", systemImage: "plus")
-                                                .font(.footnote.weight(.semibold))
-                                        }
-                                    }
-                                }
-                                if model.games.isEmpty {
-                                    Text("No games in this group right now.\(canManageGames ? " Add one to get playing." : "")")
-                                        .font(.subheadline).foregroundStyle(.secondary)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .padding(14)
-                                        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
-                                }
-                                ForEach(model.games, id: \.key) { game in
-                                    SwipeRemoveRow(enabled: canManageGames,
-                                                   isOpen: Binding(get: { openGameKey == game.key },
-                                                                   set: { openGameKey = $0 ? game.key : nil }),
-                                                   onRemove: { gameToRemove = (game.key, game.info.name) }) {
-                                        Button { play(game.key) } label: {
-                                            HStack(spacing: 12) {
-                                                Image(systemName: gameIcon(game.key))
-                                                    .font(.title3).foregroundStyle(.indigo).frame(width: 32)
-                                                VStack(alignment: .leading, spacing: 2) {
-                                                    Text(game.info.name).font(.body.weight(.semibold)).foregroundStyle(.primary)
-                                                    Text(model.summary(for: game.key))
-                                                        .font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
-                                                }
-                                                Spacer()
-                                                Image(systemName: "chevron.right")
-                                                    .font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
-                                            }
-                                            .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-                                        .padding(14)
-                                        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
-                                    }
-                                }
-                                if canManageGames, let removed = state.group?.removedGames, !removed.isEmpty {
-                                    Text("Removed games — history kept, re-add to count again.")
-                                        .font(.footnote).foregroundStyle(.secondary)
-                                    ForEach(removed, id: \.id) { game in
-                                        HStack(spacing: 12) {
-                                            Text(game.name).foregroundStyle(.secondary)
-                                            Spacer()
-                                            Button("Re-add") { readdGame(game) }
-                                                .font(.footnote.weight(.semibold))
-                                        }
-                                        .padding(.horizontal, 14).padding(.vertical, 10)
-                                        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
-                                    }
-                                }
-                                Text(canManageGames ? "Tap a game to play. Swipe left to remove." : "Tap a game to play. Log in once on the Login tab with Apple.")
-                                    .font(.footnote).foregroundStyle(.secondary)
-                            }
-
-                            // Daily leaderboard — always visible
-                            VStack(alignment: .leading, spacing: 10) {
-                                Text("Today's leaderboard").font(.headline)
-                                let totals = state.overall.today.totals.sorted { $0.total > $1.total }
-                                if totals.allSatisfy({ $0.total == 0 }) {
-                                    Text("No scores yet today. Be first.")
-                                        .font(.subheadline).foregroundStyle(.secondary)
-                                }
-                                ForEach(Array(totals.enumerated()), id: \.element.id) { i, t in
-                                    HStack(spacing: 12) {
-                                        Text("\(i + 1)").foregroundStyle(.secondary)
-                                            .frame(width: 20).monospacedDigit()
-                                        AvatarView(name: model.name(of: t.id), avatar: model.avatar(of: t.id))
-                                        Text(model.name(of: t.id)).fontWeight(i == 0 && t.total > 0 ? .bold : .regular)
-                                        if let st = model.streakRow(of: t.id), (st.streak ?? 0) > 0 {
-                                            Label("\(st.streak ?? 0)", systemImage: "flame.fill")
-                                                .font(.footnote.weight(.semibold)).foregroundStyle(.orange)
-                                                .accessibilityLabel("\(st.streak ?? 0) day streak")
-                                        }
-                                        if state.overall.today.winnerIds.contains(t.id) && t.total > 0 {
-                                            Image(systemName: "trophy.fill").foregroundStyle(.yellow).font(.footnote)
-                                        }
-                                        Spacer()
-                                        Text("\(Int(t.total)) pts").fontWeight(.semibold).monospacedDigit()
-                                    }
-                                    if i < totals.count - 1 { Divider() }
-                                }
-                            }
-                            .padding(16)
-                            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 16))
-
-                            VStack(alignment: .leading, spacing: 10) {
-                                Text("Standings").font(.headline)
-                                Picker("Range", selection: $range) {
-                                    Text("7 days").tag("d7")
-                                    Text("30 days").tag("d30")
-                                    Text("All time").tag("all")
-                                }
-                                .pickerStyle(.segmented)
-                                ForEach(Array(rows(state).enumerated()), id: \.element.id) { i, row in
-                                    HStack(spacing: 12) {
-                                        Text("\(i + 1)").foregroundStyle(.secondary).frame(width: 20).monospacedDigit()
-                                        AvatarView(name: row.name, avatar: model.avatar(of: row.id))
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(row.name).fontWeight(.semibold)
-                                            Text("\(row.dailyWins) daily wins · \(row.daysPlayed) days played")
-                                                .font(.caption).foregroundStyle(.secondary)
-                                            Text("🔥 \(row.streak ?? 0)-day streak · best \(row.longestStreak ?? 0)\(row.streakAtRisk == true ? " · log today to keep it" : "")")
-                                                .font(.caption).foregroundStyle(.orange)
-                                        }
-                                        Spacer()
-                                        Text("\(Int(row.points))").font(.title3.weight(.bold)).monospacedDigit()
-                                    }
-                                    if i < rows(state).count - 1 { Divider() }
-                                }
-                                if let resetAt = state.group?.standingsResetAt {
-                                    Text("Standings reset \(String(resetAt.prefix(10))) — only scores logged after that count.")
-                                        .font(.footnote).foregroundStyle(.secondary)
-                                }
-                                if state.me?.admin == true || state.group?.isOwner == true {
-                                    Divider()
-                                    Button(role: .destructive) { showResetConfirm = true } label: {
-                                        if resetBusy { ProgressView() }
-                                        else { Label("Reset all-time standings", systemImage: "arrow.counterclockwise") }
-                                    }
-                                    .disabled(resetBusy)
-                                    Text("Admin: points, wins and averages restart from zero for this group. History, today's board and personal bests stay.")
-                                        .font(.footnote).foregroundStyle(.secondary)
-                                    if let resetNote {
-                                        Text(resetNote).font(.footnote).foregroundStyle(.green)
-                                    }
-                                }
-                            }
-                            .padding(16)
-                            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 16))
+                    GeometryReader { geo in
+                        ScrollView {
+                            boardContent(state, wide: geo.size.width >= 700)
+                                .padding(16)
+                                .frame(maxWidth: 1100)
+                                .frame(maxWidth: .infinity)
                         }
-                        .padding(16)
                     }
                 } else if model.loadFailed {
                     ContentUnavailableView {
@@ -1338,6 +1392,10 @@ struct LoginView: View {
                 }
                 Section("Tip jar") { TipJarView() }
             }
+            // Wide screens (iPhone Duo unfolded): keep the form readable
+            // instead of stretching full width. No effect when compact.
+            .frame(maxWidth: 700)
+            .frame(maxWidth: .infinity)
             .navigationTitle("Login")
             .task {
                 await web.syncCookies()
@@ -1608,6 +1666,8 @@ struct ScoreSheet: View {
                 Spacer()
             }
             .padding()
+            .frame(maxWidth: 560)
+            .frame(maxWidth: .infinity)
             .navigationTitle("Log \(name.isEmpty ? gameName(game) : name)")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear { if game != "wordle" { focused = true } }

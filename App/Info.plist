@@ -36,11 +36,15 @@
 	</dict>
 	<key>UILaunchScreen</key>
 	<dict/>
+	<!-- Not full-screen-only: lets the window resize on fold/unfold
+	     (iPhone Duo) and in Split View instead of letterboxing. -->
 	<key>UIRequiresFullScreen</key>
-	<true/>
+	<false/>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 	<key>UISupportedInterfaceOrientations~ipad</key>
 	<array>
