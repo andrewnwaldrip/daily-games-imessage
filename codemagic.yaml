@@ -22,6 +22,56 @@ workflows:
         BUNDLE_ID: "com.drewhou.dailygames"
       xcode: latest
     scripts:
+      - name: Install provisioning profile v3 from App Store Connect
+        script: |
+          # Codemagic ios_signing cache only has the stale profile.
+          # Download v3 (aps-environment) via ASC API using the
+          # app_store_connect integration env vars and install it.
+          python3 - <<'PYEOF'
+          import os, json, time, base64, subprocess, tempfile, urllib.request, re, pathlib, sys
+
+          def b64u(b): return base64.urlsafe_b64encode(b).rstrip(b'=').decode()
+          kid = os.environ['APP_STORE_CONNECT_KEY_IDENTIFIER']
+          iss = os.environ['APP_STORE_CONNECT_ISSUER_ID']
+          key = os.environ['APP_STORE_CONNECT_PRIVATE_KEY']
+          header = b64u(json.dumps({'alg':'ES256','kid':kid,'typ':'JWT'}).encode())
+          now = int(time.time())
+          payload = b64u(json.dumps({'iss':iss,'iat':now,'exp':now+1200,'aud':'appstoreconnect-v1'}).encode())
+          msg = f'{header}.{payload}'.encode()
+          with tempfile.NamedTemporaryFile('w', suffix='.p8', delete=False) as f:
+              f.write(key); kf = f.name
+          try:
+              der = subprocess.check_output(['openssl','dgst','-sha256','-sign',kf], input=msg)
+          finally:
+              os.unlink(kf)
+          # DER ECDSA sig -> raw r||s
+          assert der[0] == 0x30
+          i = 2
+          if der[1] & 0x80: i += der[1] & 0x7f
+          def read_int(d, i):
+              assert d[i] == 0x02
+              ln = d[i+1]; v = d[i+2:i+2+ln]
+              return v.lstrip(b'\x00').rjust(32, b'\x00'), i+2+ln
+          r, i = read_int(der, i); s, i = read_int(der, i)
+          token = f'{header}.{payload}.{b64u(r+s)}'
+          req = urllib.request.Request('https://api.appstoreconnect.apple.com/v1/profiles/2QLWA5A4AA',
+                                       headers={'Authorization': f'Bearer {token}'})
+          data = json.load(urllib.request.urlopen(req))
+          attrs = data['data']['attributes']
+          print('profile:', attrs['name'], attrs['profileState'], attrs['profileType'])
+          content = base64.b64decode(attrs['profileContent'])
+          m = re.search(rb'<key>UUID</key>\s*<string>([0-9A-Fa-f-]{36})</string>', content)
+          uuid = m.group(1).decode() if m else '2QLWA5A4AA'
+          dirs = [os.environ['PROFILE_DIR']] if os.environ.get('PROFILE_DIR') else [
+              '~/Library/MobileDevice/Provisioning Profiles',
+              '~/Library/Developer/Xcode/UserData/Provisioning Profiles']
+          for d in dirs:
+              dest_dir = pathlib.Path(os.path.expanduser(d))
+              dest_dir.mkdir(parents=True, exist_ok=True)
+              dest = dest_dir / f'{uuid}.mobileprovision'
+              dest.write_bytes(content)
+              print('installed:', dest)
+          PYEOF
       - name: Install XcodeGen and generate Xcode project
         script: |
           brew install xcodegen
