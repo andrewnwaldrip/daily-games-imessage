@@ -27,7 +27,23 @@ workflows:
           brew install xcodegen
           xcodegen generate
       - name: Set up code signing settings on Xcode project
-        script: xcode-project use-profiles
+        script: |
+          xcode-project use-profiles
+          # use-profiles may pick the stale cached "DailyGames App Store"
+          # profile (no aps-environment). Force the v3 profile, which
+          # includes Push Notifications.
+          python3 - <<'PYEOF'
+          import re, pathlib
+          p = pathlib.Path("DailyGames.xcodeproj/project.pbxproj")
+          s = p.read_text()
+          s2 = re.sub(r'PROVISIONING_PROFILE_SPECIFIER = "[^"]*";',
+                      'PROVISIONING_PROFILE_SPECIFIER = "DailyGames App Store v3";', s)
+          if s2 == s and "DailyGames App Store v3" not in s:
+              raise SystemExit("specifier not found in pbxproj")
+          p.write_text(s2)
+          print("profile specifier forced to DailyGames App Store v3")
+          PYEOF
+          grep -o 'PROVISIONING_PROFILE_SPECIFIER = "[^"]*"' DailyGames.xcodeproj/project.pbxproj | sort -u
       - name: Build IPA for distribution
         script: |
           xcode-project build-ipa \
