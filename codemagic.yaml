@@ -15,7 +15,9 @@ workflows:
     environment:
       ios_signing:
         distribution_type: app_store
-        bundle_identifier: com.drewhou.dailygames
+        bundle_identifier:
+          - com.drewhou.dailygames
+          - com.drewhou.dailygames.widget
       vars:
         XCODE_PROJECT: "DailyGames.xcodeproj"
         XCODE_SCHEME: "DailyGames"

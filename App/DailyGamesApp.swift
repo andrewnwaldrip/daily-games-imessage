@@ -6,6 +6,7 @@ import PhotosUI
 import StoreKit
 import SafariServices
 import UserNotifications
+import WidgetKit
 
 private let scoreboardURL = URL(string: "https://daily-games-scoreboard.vercel.app")!
 private let gameOrder = ["krillion", "umps", "wordle"]
@@ -112,6 +113,7 @@ struct ContentView: View {
     @StateObject private var board = BoardModel()
     @StateObject private var web = WebViewModel()
     @ObservedObject private var push = PushManager.shared
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         TabView(selection: $tab) {
@@ -133,6 +135,11 @@ struct ContentView: View {
             .tag(2)
         }
         .tint(.indigo)
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                WidgetCenter.shared.reloadAllTimelines()
+            }
+        }
         .task {
             await board.load()
             if board.state?.me != nil { await push.uploadToken() }
@@ -294,6 +301,10 @@ final class BoardModel: ObservableObject {
     func selectGroup(_ id: String) {
         selectedGroupId = id
         UserDefaults.standard.set(id, forKey: "dg-group")
+        // Widget reads the selected group from the App Group.
+        UserDefaults(suiteName: "group.com.drewhou.dailygames")?
+            .set(id, forKey: "dg-group")
+        WidgetCenter.shared.reloadAllTimelines()
         Task { await load() }
     }
 
@@ -306,6 +317,9 @@ final class BoardModel: ObservableObject {
             let (data, _) = try await URLSession.shared.data(from: url)
             state = try JSONDecoder().decode(StateResponse.self, from: data)
             loadFailed = false
+            UserDefaults(suiteName: "group.com.drewhou.dailygames")?
+                .set(selectedGroupId, forKey: "dg-group")
+            WidgetCenter.shared.reloadAllTimelines()
         } catch {
             if state == nil { loadFailed = true }
         }
@@ -1567,6 +1581,26 @@ struct PopupWebView: UIViewRepresentable {
     func updateUIView(_ view: WKWebView, context: Context) {}
 }
 
+// Plain-steps widget help so the whole squad can add it.
+struct WidgetHelpSection: View {
+    var body: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("1. Go to your home screen.")
+                Text("2. Press and hold an empty spot until the apps wiggle.")
+                Text("3. Tap the + at the top.")
+                Text("4. Search \u{201c}Daily Games\u{201d} and tap it.")
+                Text("5. Pick a size, tap Add Widget, then Done.")
+            }
+            .font(.subheadline)
+        } header: {
+            Text("Add the widget")
+        } footer: {
+            Text("Shows today's leaderboard and who still needs to play. It follows the group you have open in the app.")
+        }
+    }
+}
+
 struct LoginView: View {
     @ObservedObject var board: BoardModel
     @ObservedObject var web: WebViewModel
@@ -1697,6 +1731,7 @@ struct LoginView: View {
                     } footer: {
                         Text("Chat messages, when someone logs their scores, and an evening reminder if you haven't played.")
                     }
+                    WidgetHelpSection()
                     Section {
                         Button("Log out", role: .destructive) { logout() }.disabled(busy)
                     }

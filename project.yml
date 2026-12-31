@@ -14,7 +14,11 @@ targets:
         com.apple.developer.applesignin: [Default]
         aps-environment: production
         com.apple.developer.associated-domains: [applinks:daily-games-scoreboard.vercel.app]
+        com.apple.security.application-groups: [group.com.drewhou.dailygames]
     resources: [App/Assets.xcassets]
+    dependencies:
+      - target: DailyGamesWidget
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.drewhou.dailygames
@@ -24,3 +28,22 @@ targets:
         MARKETING_VERSION: "1.0"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "5.0"
+
+  DailyGamesWidget:
+    type: app-extension
+    platform: iOS
+    sources: [Widget]
+    entitlements:
+      path: Widget/DailyGamesWidget.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.drewhou.dailygames]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.drewhou.dailygames.widget
+        INFOPLIST_FILE: Widget/Info.plist
+        TARGETED_DEVICE_FAMILY: "1,2"
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+        SKIP_INSTALL: "YES"
