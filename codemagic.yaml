@@ -33,7 +33,19 @@ workflows:
           def b64u(b): return base64.urlsafe_b64encode(b).rstrip(b'=').decode()
           kid = os.environ['APP_STORE_CONNECT_KEY_IDENTIFIER']
           iss = os.environ['APP_STORE_CONNECT_ISSUER_ID']
-          key = os.environ['APP_STORE_CONNECT_PRIVATE_KEY']
+          key = os.environ['APP_STORE_CONNECT_PRIVATE_KEY'].strip()
+          # Codemagic may deliver the key as PEM, PEM with literal \n
+          # escapes, or base64 of the PEM. Normalize to PEM.
+          if '-----BEGIN' not in key:
+              try:
+                  decoded = base64.b64decode(key, validate=False).decode()
+                  if '-----BEGIN' in decoded:
+                      key = decoded.strip()
+              except Exception:
+                  pass
+          key = key.replace('\\n', '\n').replace('\\r', '')
+          if not key.endswith('\n'):
+              key += '\n'
           header = b64u(json.dumps({'alg':'ES256','kid':kid,'typ':'JWT'}).encode())
           now = int(time.time())
           payload = b64u(json.dumps({'iss':iss,'iat':now,'exp':now+1200,'aud':'appstoreconnect-v1'}).encode())
