@@ -34,9 +34,13 @@ struct ContentView: View {
             .tabItem { Label("Board", systemImage: "list.number") }
             .tag(0)
 
+            ChatView(board: board, web: web)
+            .tabItem { Label("Chat", systemImage: "bubble.left.and.bubble.right.fill") }
+            .tag(1)
+
             LoginView(board: board, web: web)
             .tabItem { Label("Login", systemImage: "person.crop.circle") }
-            .tag(1)
+            .tag(2)
         }
         .tint(.indigo)
         .fullScreenCover(item: $playingGame, onDismiss: {
@@ -85,7 +89,7 @@ struct ContentView: View {
                     return
                 } catch { /* fall through to login; invite stays pending */ }
             }
-            tab = 1 // Login: invite auto-joins after Apple sign-in
+            tab = 2 // Login: invite auto-joins after Apple sign-in
         }
     }
 
@@ -878,6 +882,217 @@ struct SwipeRemoveRow<Content: View>: View {
                     dragX = 0
                 }
             }
+    }
+}
+
+// MARK: - Group chat
+
+struct ChatMessage: Decodable, Identifiable, Equatable {
+    let id: String
+    let playerId: String
+    let name: String?
+    let text: String
+    let createdAt: String
+}
+
+struct ChatView: View {
+    @ObservedObject var board: BoardModel
+    @ObservedObject var web: WebViewModel
+    @State private var messages: [ChatMessage] = []
+    @State private var draft = ""
+    @State private var sending = false
+    @State private var loadError: String?
+    @State private var loadedGroupId: String?
+    @FocusState private var inputFocused: Bool
+
+    private var groupId: String { board.selectedGroupId }
+    private var meId: String? { board.state?.me?.id }
+
+    var body: some View {
+        NavigationStack {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        if let loadError {
+                            Text(loadError)
+                                .font(.subheadline).foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.top, 24)
+                        } else if messages.isEmpty {
+                            Text("No messages yet. Say hi.")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.top, 24)
+                        }
+                        ForEach(messages) { message in
+                            bubble(message).id(message.id)
+                        }
+                    }
+                    .padding(16)
+                    .frame(maxWidth: 800)
+                    .frame(maxWidth: .infinity)
+                }
+                .refreshable { await load(full: true) }
+                .onChange(of: messages.count) { _, _ in scrollToLatest(proxy) }
+                .onAppear { scrollToLatest(proxy) }
+            }
+            .navigationTitle(board.state?.group?.name ?? "Chat")
+            .navigationBarTitleDisplayMode(.inline)
+            .safeAreaInset(edge: .bottom) { inputBar }
+        }
+        // Poll while the chat tab is on screen; switching groups reloads.
+        .task(id: groupId) {
+            await web.syncCookies()
+            if board.state == nil { await board.load() }
+            await load(full: true)
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                if Task.isCancelled { break }
+                await load(full: false)
+            }
+        }
+    }
+
+    private func scrollToLatest(_ proxy: ScrollViewProxy) {
+        guard let last = messages.last else { return }
+        DispatchQueue.main.async {
+            withAnimation(.easeOut(duration: 0.2)) {
+                proxy.scrollTo(last.id, anchor: .bottom)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func bubble(_ message: ChatMessage) -> some View {
+        let mine = message.playerId == meId
+        HStack(alignment: .bottom, spacing: 8) {
+            if mine { Spacer(minLength: 48) }
+            if !mine {
+                AvatarView(name: message.name ?? board.name(of: message.playerId),
+                           avatar: board.avatar(of: message.playerId), size: 28)
+            }
+            VStack(alignment: mine ? .trailing : .leading, spacing: 3) {
+                if !mine {
+                    Text(message.name ?? board.name(of: message.playerId))
+                        .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                }
+                Text(message.text)
+                    .font(.body)
+                    .foregroundStyle(mine ? Color.white : Color.primary)
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(mine ? Color.indigo : Color(.secondarySystemBackground),
+                                in: RoundedRectangle(cornerRadius: 16))
+                Text(timeLabel(message.createdAt))
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            if !mine { Spacer(minLength: 48) }
+        }
+    }
+
+    private var inputBar: some View {
+        HStack(alignment: .bottom, spacing: 10) {
+            TextField("Message…", text: $draft, axis: .vertical)
+                .lineLimit(1...4)
+                .focused($inputFocused)
+                .padding(.horizontal, 12).padding(.vertical, 9)
+                .background(Color(.secondarySystemBackground),
+                            in: RoundedRectangle(cornerRadius: 20))
+                .onSubmit { send() }
+            Button { send() } label: {
+                Image(systemName: "arrow.up.circle.fill")
+                    .font(.title)
+            }
+            .disabled(sending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .accessibilityLabel("Send message")
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .frame(maxWidth: 800)
+        .frame(maxWidth: .infinity)
+        .background(.bar)
+    }
+
+    private func timeLabel(_ iso: String) -> String {
+        let parser = ISO8601DateFormatter()
+        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard let date = parser.date(from: iso) else { return "" }
+        if Calendar.current.isDateInToday(date) {
+            return date.formatted(.dateTime.hour().minute())
+        }
+        return date.formatted(.dateTime.month(.abbreviated).day().hour().minute())
+    }
+
+    private struct MessagesResponse: Decodable { let messages: [ChatMessage] }
+    private struct SendResponse: Decodable { let message: ChatMessage }
+    private struct ErrorResponse: Decodable { let error: String? }
+
+    private func load(full: Bool) async {
+        let gid = groupId
+        var comps = URLComponents(url: scoreboardURL.appendingPathComponent("api/messages"),
+                                  resolvingAgainstBaseURL: false)!
+        var items = [URLQueryItem(name: "group", value: gid)]
+        if !full, loadedGroupId == gid, let last = messages.last {
+            items.append(URLQueryItem(name: "since", value: last.createdAt))
+        }
+        comps.queryItems = items
+        do {
+            let (data, response) = try await URLSession.shared.data(from: comps.url!)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard status == 200 else {
+                if full || loadedGroupId != gid {
+                    let err = try? JSONDecoder().decode(ErrorResponse.self, from: data)
+                    loadError = status == 401
+                        ? "Log in on the Login tab to chat."
+                        : (err?.error ?? "Couldn't load chat.")
+                    messages = []
+                }
+                return
+            }
+            let decoded = try JSONDecoder().decode(MessagesResponse.self, from: data)
+            guard gid == groupId else { return } // group switched mid-flight
+            loadError = nil
+            if full || loadedGroupId != gid {
+                messages = decoded.messages
+            } else {
+                let known = Set(messages.map(\.id))
+                messages += decoded.messages.filter { !known.contains($0.id) }
+            }
+            loadedGroupId = gid
+        } catch {
+            if messages.isEmpty { loadError = "Couldn't load chat. Pull to retry." }
+        }
+    }
+
+    private func send() {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !sending else { return }
+        sending = true
+        Task {
+            defer { sending = false }
+            do {
+                var request = URLRequest(url: scoreboardURL.appendingPathComponent("api/messages"))
+                request.httpMethod = "POST"
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.httpBody = try JSONSerialization.data(
+                    withJSONObject: ["text": String(text.prefix(500)), "groupId": groupId])
+                let (data, response) = try await URLSession.shared.data(for: request)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                guard status == 200 else {
+                    let err = try? JSONDecoder().decode(ErrorResponse.self, from: data)
+                    loadError = status == 401
+                        ? "Log in on the Login tab to chat."
+                        : (err?.error ?? "Couldn't send.")
+                    return
+                }
+                let decoded = try JSONDecoder().decode(SendResponse.self, from: data)
+                if !messages.contains(where: { $0.id == decoded.message.id }) {
+                    messages.append(decoded.message)
+                }
+                loadError = nil
+                draft = ""
+            } catch {
+                loadError = "Couldn't send. Try again."
+            }
+        }
     }
 }
 
