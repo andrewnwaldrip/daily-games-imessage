@@ -1731,7 +1731,6 @@ struct LoginView: View {
                     } footer: {
                         Text("Chat messages, when someone logs their scores, and an evening reminder if you haven't played.")
                     }
-                    WidgetHelpSection()
                     Section {
                         Button("Log out", role: .destructive) { logout() }.disabled(busy)
                     }

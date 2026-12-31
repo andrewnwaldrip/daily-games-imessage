@@ -26,8 +26,6 @@ workflows:
         script: |
           brew install xcodegen
           xcodegen generate
-      - name: Fetch widget extension signing files
-        script: app-store-connect fetch-signing-files com.drewhou.dailygames.widget --type IOS_APP_STORE
       - name: Set up code signing settings on Xcode project
         script: xcode-project use-profiles
       - name: Build IPA for distribution
